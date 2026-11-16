@@ -120,7 +120,6 @@ module wau_core_station #(
     wire signed [DATA_WIDTH-1:0] alu_out_value;
 
     reg result_latched_valid;
-    reg signed [DATA_WIDTH-1:0] result_latched_value;
 
     integer cache_idx;
     integer cache_scan;
@@ -284,7 +283,6 @@ module wau_core_station #(
             cache_lookup_count <= 32'd0;
             alu_in_valid <= 1'b0;
             result_latched_valid <= 1'b0;
-            result_latched_value <= {DATA_WIDTH{1'b0}};
             out_b_reg <= {DATA_WIDTH{1'b0}};
             out_is_fast_path <= 1'b0;
             out_dst_core <= COORD_DST_SENTINEL;
@@ -354,7 +352,6 @@ module wau_core_station #(
                 ST_EXEC: begin
                     if (alu_out_valid) begin
                         result_latched_valid <= 1'b1;
-                        result_latched_value <= alu_out_value;
                     end
 
                     if (wait_cycles != 8'd0) begin
@@ -366,7 +363,14 @@ module wau_core_station #(
                         out_tag <= active_tag;
                         out_flow_id <= active_flow_id;
                         out_stage_id <= active_stage_id;
-                        out_value <= alu_out_valid ? alu_out_value : result_latched_value;
+                        // The ALU re-registers result_comb every clock and its
+                        // operands are frozen for the whole of ST_EXEC, so
+                        // alu_out_value here has settled for the op's full
+                        // declared latency. result_latched_valid only gates
+                        // completion; the old design also latched the VALUE one
+                        // cycle after dispatch, which sampled a multi-cycle op such as `div`
+                        // after a single clock.
+                        out_value <= alu_out_value;
                         out_b_reg <= active_b_reg;
 
                         fp_scratch = fast_path_lookup(active_flow_id, active_stage_id);
@@ -388,7 +392,7 @@ module wau_core_station #(
                         cache_opcode[victim_index] <= active_opcode;
                         cache_a[victim_index] <= op_a;
                         cache_b[victim_index] <= op_b;
-                        cache_value[victim_index] <= alu_out_valid ? alu_out_value : result_latched_value;
+                        cache_value[victim_index] <= alu_out_value;
                         if (CACHE_LRU_ENABLED) begin
                             cache_age[victim_index] <= cache_age_clock;
                             cache_age_clock <= cache_age_clock + 32'd1;
@@ -408,6 +412,19 @@ module wau_core_station #(
                 ST_OUT: begin
                     if (out_valid && out_ready) begin
                         state <= ST_IDLE;
+                    end else if (out_valid && out_is_fast_path) begin
+                        // Never wait on a peer. A fast-path hop whose target
+                        // did not accept on the first offered cycle (target
+                        // busy, contract-gated, or -- with a self-hop -- this
+                        // very station, which cannot become idle while it
+                        // waits) is re-addressed to the coordinator, which
+                        // absorbs it exactly like a cross-line hop and
+                        // re-dispatches the next stage. Two stations
+                        // fast-pathing into each other while both busy would
+                        // otherwise deadlock. The data plane is unbuffered, so
+                        // the packet has not left yet and may be re-addressed.
+                        out_is_fast_path <= 1'b0;
+                        out_dst_core <= COORD_DST_SENTINEL;
                     end
                 end
 

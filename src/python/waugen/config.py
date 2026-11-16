@@ -1072,7 +1072,7 @@ def _load_programs(value: Any, *, flows: tuple[FlowSpec, ...]) -> tuple[ProgramS
 
 def load_config(path: Path) -> ProjectConfig:
     try:
-        payload = json.loads(path.read_text())
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ConfigError(f"Config file not found: {path}") from exc
     except json.JSONDecodeError as exc:

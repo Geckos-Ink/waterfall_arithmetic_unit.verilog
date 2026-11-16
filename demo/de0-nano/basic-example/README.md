@@ -83,7 +83,10 @@ demo/de0-nano/basic-example/
   (pass `-QuartusRoot` if your install lives elsewhere; the bundled
   `quartus_sh`, `quartus_pgm`, and `quartus_stp` are all used)
 * Pass `-QuartusRoot` when installed elsewhere. The historical 2026-07-06 Iris
-  report used Lite 23.1; the passing profiled 2x4 run used Lite 25.1.
+  report used Lite 23.1; the passing profiled 2x4 run and the 2026-11-17
+  25 MHz runs used Lite 25.1. The scripts' default root,
+  `C:\altera_standard\25.1std`, is a Standard install whose 30-day evaluation
+  has expired (`Error 292037`): pass `-QuartusRoot C:\altera_lite\25.1std`.
 * DE0-Nano connected via USB (USB-Blaster driver visible in Device Manager)
 * Python 3.10+ on PATH
 
@@ -128,6 +131,28 @@ If LED[6] is blinking and LED[1] is solid, the design is alive and ready.
 # server still running
 .\scripts\run_cw_stress.ps1 -Config .\build\cw_stress_2x2_merged.json -RandomIters 1024 -RandomRange 1023 -Seed 1592594996
 ```
+
+### Clock profiles, fabric and fast-path variants
+
+`build_cw_stress.ps1` (and `build.ps1` for `-ClockDivLog2`) take:
+
+| Switch | Effect |
+|---|---|
+| `-ClockDivLog2 N` | WAU/JTAG clock = `CLOCK_50 / 2**N` (default `4` = 3.125 MHz). Sets the RTL macro **and** the SDC's `WAU_CLK`, so TimeQuest checks the real clock. `1` (25 MHz) closes at every corner for the 2x2 images since the router loop was removed. |
+| `-Topology lines\|chain\|matrix` | Override `device.highway.topology` (default: the config's, `lines`). |
+| `-StationProgram` | Enable the per-core fast-path table. |
+| `-KeepBaseFlows` | Keep the base config's own flows next to the CW flow, e.g. the signed `div`/`mod` probe in `host\config\wau_de0_nano_cw_div_probe_base.json` (flow 91; run it with `-FlowId 91` on the runner). |
+| `-Label NAME` | Suffix every `build\cw_stress_<grid>_*` artifact so variants do not overwrite each other. |
+
+```powershell
+.\scripts\build_cw_stress.ps1 -GridX 2 -GridY 2 -ClockDivLog2 1 -Label lines_div2 -QuartusRoot C:\altera_lite\25.1std
+.\scripts\build_cw_stress.ps1 -GridX 2 -GridY 2 -ClockDivLog2 1 -Label divprobe -KeepBaseFlows `
+    -BaseConfig .\host\config\wau_de0_nano_cw_div_probe_base.json -QuartusRoot C:\altera_lite\25.1std
+```
+
+The generator also emits `wau_timing.sdc` (multicycle exceptions for `div`/`mod`),
+which the project reads after its own SDC. Results:
+[`benchmarks/de0_nano_lines_fabric_benchmark.txt`](../../../benchmarks/de0_nano_lines_fabric_benchmark.txt).
 
 POSIX equivalent (Git Bash / WSL / MSYS):
 

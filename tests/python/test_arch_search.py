@@ -23,6 +23,7 @@ from waugen.arch_search import (
     CandidateKnobs,
     FitBudget,
     _fit_max_in_flight_values,
+    _workload_concurrency,
     _fits_budget,
     _knobs_from_candidate_id,
     _rank_key,
@@ -342,15 +343,34 @@ class FitMaxInFlightSweepTests(unittest.TestCase):
         self.assertEqual(max(_fit_max_in_flight_values(base_mif=16, num_flows=64)), 16)
 
     def test_report_records_swept_depths(self) -> None:
-        # CW_CONFIG has 4 flows, so the auto sweep spans {1, 2, 4}.
+        # CW_CONFIG's programs can keep 4 (flows 10+11 x2 replicas, window 4)
+        # + 1 + 1 instances resident, so the auto sweep spans {1, 2, 4, 6}.
         report = run_fit_search(CW_CONFIG, budget=_de0_budget())
-        self.assertEqual(report.max_in_flight_swept, (1, 2, 4))
-        self.assertEqual(report.to_json()["max_in_flight_swept"], [1, 2, 4])
+        self.assertEqual(report.max_in_flight_swept, (1, 2, 4, 6))
+        self.assertEqual(report.to_json()["max_in_flight_swept"], [1, 2, 4, 6])
         depths = {c.knobs.max_in_flight for c in report.candidates}
-        self.assertEqual(depths, {1, 2, 4})
+        self.assertEqual(depths, {1, 2, 4, 6})
         # Every fit candidate id carries its depth and round-trips.
         for cand in report.candidates:
             self.assertIn(f"_mif{cand.knobs.max_in_flight}", cand.knobs.candidate_id)
+
+    def test_concurrency_ceiling_counts_program_replicas(self) -> None:
+        # A one-flow stream is no longer pinned to depth 1: its replicas are
+        # real repeated inputs the tagged coordinator can overlap, bounded by
+        # the program's max_parallel_flows window.
+        payload = json.loads(CW_CONFIG.read_text(encoding="utf-8"))
+        payload["programs"] = [
+            {"id": 1, "name": "stream", "flows": [payload["flows"][0]["id"]],
+             "replicas": 8, "max_parallel_flows": 5}
+        ]
+        all_flows = payload["flows"]
+        payload["flows"] = all_flows[:1]
+        self.assertEqual(_workload_concurrency(load_config_obj(payload)), 5)
+        payload["programs"][0]["max_parallel_flows"] = 1
+        self.assertEqual(_workload_concurrency(load_config_obj(payload)), 1)
+        # Flows no program covers still count once each.
+        payload["flows"] = all_flows[:2]
+        self.assertEqual(_workload_concurrency(load_config_obj(payload)), 2)
 
     def test_lower_depth_never_costs_more_luts(self) -> None:
         # For a fixed grid/op/memory shape, a smaller in-flight depth must

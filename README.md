@@ -284,12 +284,12 @@ Run all RTL test cases with `iverilog` (generation + compile + simulation):
 ```
 
 This runs:
-- `tests/rtl/tb_wau_operation_alu.v` (ALU opcode behavior),
+- `tests/rtl/tb_wau_operation_alu.v` (ALU opcode behavior, including signed `div`/`mod` truncation toward zero),
 - `tests/rtl/tb_wau_top_demo.v` (end-to-end flow execution via coordinator/highway/core grid),
 - `tests/rtl/tb_wau_highway_mesh.v` (neighbor forwarding, backpressure, and `router_hop_count` advancement),
 - `tests/rtl/tb_wau_highway_mesh_3d.v` (vertical `up/down` routing across `grid.z` layers),
 - `tests/rtl/tb_wau_host_mmio.v` (MMIO register map: writes, reads, output_pending sticky semantics, observability counter readback),
-- `tests/rtl/tb_wau_core_fast_path_overlap.v` / `tb_wau_station_program_degenerate.v` / `tb_wau_station_program_overflow.v` ([per-core fast-path table](#per-core-fast-path-table): measured speedup + cross-line safety, disabled byte-identity, capacity-overflow safety).
+- `tests/rtl/tb_wau_core_fast_path_overlap.v` / `tb_wau_station_program_degenerate.v` / `tb_wau_station_program_overflow.v` / `tb_wau_station_program_crossfire.v` ([per-core fast-path table](#per-core-fast-path-table): measured speedup + cross-line safety, disabled byte-identity, capacity-overflow safety, deadlock freedom).
 
 Run the python unit-test suite (compiler/scheduler/CW frontends/program stress matrix/CW reference scoreboard):
 
@@ -326,7 +326,14 @@ the latency/makespan targets. The reference is also exposed as
 
 Latest tuned result as of 2026-06-14 UTC (retaining the staged autotune winner
 and re-validating deterministic scheduling, capability-aware CW lowering,
-configurable station cache, and the value scoreboard):
+configurable station cache, and the value scoreboard). *Superseded:* since the
+2026-08-01 scheduler change that schedules every `replicas x flows` instance
+instead of truncating, the same pinned knobs measure
+`exec_latency_cycles_avg=68.50` (one case 58 -> 62 cycles) and
+`makespan_cycles=84`, scoreboard still `1.0` -- identical on the commit that
+introduced it and after the 2026-11-17 changes; see
+[`benchmarks/example_pogram_benchmark.txt`](benchmarks/example_pogram_benchmark.txt).
+The 2026-06-14 figures were:
 - selected tuning point: `lane=2`, `placement=balance`, `profile=throughput_optimized`, `priority=4`, `replicas=2`, `max_parallel=1`, `max_in_flight=2`, `load_balance=least_busy`, `scheduler_policy=weighted_fair`
 - `exec_latency_cycles_avg=68.00`, `exec_latency_cycles_p95=70.00`, `makespan_cycles=42`
 - `fallback_instruction_ratio=0.3043` (21/69) and
@@ -468,7 +475,7 @@ iverilog -g2005-sv -I src/verilog/generated -o /tmp/wau_sim \
 ## Generated Artifacts
 A `generate` run emits:
 - `wau_defs.vh`: project/device/operation constants (also `WAU_STATION_CACHE_ENTRIES`, `WAU_STATION_CACHE_POLICY_{FIFO,LRU}`, `WAU_HIGHWAY_TOPOLOGY_{LINES,CHAIN,MATRIX}`, `WAU_HIGHWAY_PORT_COUNT`, `WAU_HIGHWAY_LINE_{COUNT,SIZE}`, and the `WAU_HIGHWAY_CONTRACT_*` field/limit macros)
-- `wau_operation_alu.v`: arithmetic opcode execution unit
+- `wau_operation_alu.v`: arithmetic opcode execution unit (single-cycle ops register into `y_fast`, multi-cycle ops such as `div`/`mod` into `y_multi`)
 - `wau_neighbor_forward.v`: directional valid/ready packet forwarding link
 - `wau_highway_contract.v`: the highway contracting bus — cycling slot offer, request/contract acceptance, exclusive grant with beat and lease bounds, grant/hold/defer counters
 - `wau_highway_router.v`: per-core router with local/neighbor arbitration, plus 32-bit `hop_count`/`stall_count`/`local_delivered_count`/`forward_count` observability counters. Its port set follows `device.highway.topology`: `local`/`prev`/`next` for the default per-line highway, the same plus `up`/`down` for `chain`, and `north`/`south`/`east`/`west`(+`up`/`down`) for `matrix`
@@ -479,6 +486,7 @@ A `generate` run emits:
 - `wau_host_mmio.v`: 32-bit memory-mapped host control/status register file with observability counter readback
 - `<output_module_name>.v` (demo: `wau_top.v`): top-level 2D or layered-3D core grid, exporting `obs_total_hop_count`/`stall_count`/`forward_count`/`local_delivered_count`/`cache_hit_count`/`cache_lookup_count` plus `obs_total_contract_grant_count`/`hold_cycles`/`defer_count`, and carrying the schedule-derived per-core highway contract words
 - `wau_de0_nano_top.v` (for DE0-NANO preset): board wrapper that instantiates `wau_host_mmio` for external Avalon-MM-style hosts and emulates writes from KEY[1]/SW[3:0] for stand-alone demos
+- `wau_timing.sdc`: generated timing exceptions -- a `set_multicycle_path` from the station operand registers to `y_multi`, sized from the smallest multi-cycle op latency (empty when there is none). The DE0-Nano project reads it after its own SDC
 - `wau_program.json`: compiled flow program
 - `wau_schedule.json`: human-readable schedule timeline
 - `wau_schedule.hex`: encoded 64-bit schedule words
@@ -547,9 +555,16 @@ The point of the arrangement is that the lines are genuinely independent:
   single shared highway.
 - **Every line arbitrates on its own.** The contracting bus is instantiated per
   line, so a contract taken out on one row cannot hold off another.
-- **It is materially cheaper.** Three router ports mean a much smaller crossbar
-  per core, and a line of `N` cores needs `N-1` links with no row-to-row joints
-  at all.
+- **Smaller routers, but not a smaller design at 2x2.** Three router ports
+  mean a much smaller crossbar per core, and a line of `N` cores needs `N-1`
+  links with no row-to-row joints. Board calibration (2026-11-17, Quartus Lite
+  25.1, `mesh_stress.cw` 2x2, identical knobs) nevertheless measured `lines` at
+  **9,084 LEs vs 7,517 for `matrix`** (+20.8%) and ~3.2 ns less slack: with a
+  power-of-two `GRID_X` the matrix router has no divider and its edge ports tie
+  off, while `lines` pays for one hub per line per plane, a contract bus per
+  line and the hub demux in `wau_top`. In exchange it moved **32% fewer router
+  hops** (34 vs 50 per case). Larger and non-power-of-two grids are still
+  uncalibrated.
 - **It sidesteps the [non-power-of-two LE blow-up](#non-power-of-two-grid-blows-the-le-budget)**
   entirely: with no `dst_core % GRID_X` / `dst_core / GRID_X` in the router,
   there is no `LPM_DIVIDE` to infer per port, whatever the grid shape.
@@ -693,6 +708,18 @@ never touching the coordinator for that hop.
   positions a legacy result would use, so the coordinator's relaxed matching
   recognizes it as an ordinary stage completion and re-dispatches the next
   stage normally. Correct, just without a speedup for that one hop.
+- **Deadlock-free by construction.** A station never waits on a peer: a hop
+  its target does not accept on the first offered cycle is re-addressed to the
+  coordinator, and the table never names the producing core as its own
+  target. Without this the first live board run hung (consecutive CW stages
+  on one core; two cores hopping into each other while both busy) --
+  `tests/rtl/tb_wau_station_program_crossfire.v` pins it.
+- **Board-verified, no speedup yet on `lines`.** On the DE0-Nano
+  (`mesh_stress.cw` 2x2, 25 MHz) the table passes 1032/1032 random and
+  520/520 MNIST triggers, but 29 of its 30 entries cross highway lines under
+  the default `balance` placement and are absorbed by the coordinator, so the
+  router counters match the disabled image exactly. Line-aware placement is
+  needed before it pays off there ([ROADMAP](ROADMAP.md)).
 - **`device.enable_runtime_auto_adapt`** now actually reaches the generated
   RTL (previously validated but never read) and defaults to `false`, driving
   `wau_coordinator`'s `enable_auto_adapt` *reset* value — still writable live
@@ -709,10 +736,17 @@ never touching the coordinator for that hop.
 // @wau lowering_profile=latency_optimized
 // @wau program_priority=4
 // @wau program_load_balance=least_busy
+// @wau station_program=on
+// @wau station_program_table_bits=5
 ```
 
+`station_program` / `station_program_table_bits` toggle and size the per-core
+fast-path table (`compiler.station_program`) per kernel; without either the
+base config's setting is left untouched.
+
 Precedence is:
-- explicit CLI flags (`--lane-parallelism`, `--max-in-flight`, `--dtype`) win,
+- explicit CLI flags (`--lane-parallelism`, `--max-in-flight`, `--dtype`,
+  `--station-program`, `--station-program-table-bits`) win,
 - otherwise pragma values are used,
 - otherwise compile defaults apply.
 
@@ -771,8 +805,8 @@ non-MMIO integrations.
 This is a robust **basis**, not final silicon architecture:
 - Control-plane dispatch and data-plane results now traverse explicit neighbor-linked highway meshes with valid/ready backpressure.
 - `grid.z > 1` emits layered 3D core indexing and vertical `up/down` mesh links; this path is currently verified with `iverilog` (`tb_wau_highway_mesh_3d`) and has not yet been calibrated on the DE0-NANO board flow.
-- The [per-core fast-path table](#per-core-fast-path-table) (`compiler.station_program`, default off) is currently verified with `iverilog` only (measured cycle-count speedup, cross-line safety, capacity-overflow safety) and has not yet been run on the DE0-Nano board flow.
-- The historical 2026-07-06 generic 2x4 image fit at 99% but violated timing and timed out. On 2026-07-13, Quartus Lite 25.1 built a program-profiled 2x4 image with a /16 timing-safe WAU clock: `21,478 / 22,320` LEs (96%), `12 / 132` multiplier elements, positive setup slack at every reported corner, and `1032/1032` live scoreboard pass at `95.4` ops/s. Watchdog expiry is now a fail-fast circuit/configuration fault, never a throughput sample. Quartus still reports a combinational router loop, so registered/elastic router links remain required before restoring a fast mesh clock.
+- The [per-core fast-path table](#per-core-fast-path-table) (`compiler.station_program`, default off) is verified with `iverilog` (speedup, cross-line safety, overflow safety, deadlock freedom) and on the DE0-Nano (correct on `mesh_stress.cw` 2x2, but no measured speedup there under `lines` because nearly every hop crosses lines).
+- The historical 2026-07-06 generic 2x4 image fit at 99% but violated timing and timed out. On 2026-07-13, Quartus Lite 25.1 built a program-profiled 2x4 image with a /16 timing-safe WAU clock: `21,478 / 22,320` LEs (96%), `12 / 132` multiplier elements, positive setup slack at every reported corner, and `1032/1032` live scoreboard pass at `95.4` ops/s. Watchdog expiry is now a fail-fast circuit/configuration fault, never a throughput sample. That image still had a combinational router loop; on 2026-11-17 the router's turn-legality mask removed it, and 2x2 images now close timing at a **25 MHz** WAU clock (`-ClockDivLog2 1`), 8x faster -- see [the 2026-11-17 board run](#loop-free-per-line-fabric-at-25-mhz--live-board-run-2026-11-17). Registered/elastic router links remain the route to 50 MHz and to larger grids.
 - The DE0-Nano's 32 MB external SDRAM is currently held inactive and is not counted as WAU cache. Active station caches remain on-chip register structures (1..32 entries per core); an SDRAM controller/cache hierarchy remains future work.
 - On 2026-07-07 the ad-hoc `CWs/stress/mesh_stress.cw` kernel was synthesized (Quartus Lite 23.1; Standard 25.1's eval is still expired) and run at 2x2 — a 27-node flow at `10,268 / 22,320` LEs (46%) passing `1032/1032` random and `520/520` real-MNIST triggers at ~1.7x the example's per-case mesh traffic and zero stalls. A build-script bug (`$ErrorActionPreference=Stop` turning Quartus 25.1's benign `TBBmalloc` stderr into a fatal error) was fixed so 25.1 runs can proceed once licensed.
 - Runtime adaptation is implemented as primary/fallback/candidate core selection per node, constrained by per-core capability metadata.
@@ -937,6 +971,35 @@ Two findings worth calling out:
   on the same hardware, because image data is spatially correlated. This is the
   data-exchange-efficiency signal the dataset path was added to expose.
 
+### Loop-free per-line fabric at 25 MHz — live board run (2026-11-17)
+First board calibration of the current fabric (default `lines` highway,
+contract bus, generated multicycle exceptions), compiled with Quartus Prime
+**Lite** 25.1 (`C:\altera_lite\25.1std`; the Standard 25.1 evaluation has
+expired). Full record:
+[`benchmarks/de0_nano_lines_fabric_benchmark.txt`](benchmarks/de0_nano_lines_fabric_benchmark.txt).
+
+| Image (2x2, `mesh_stress.cw`) | WAU clock | LEs | Worst setup slack | Live result |
+|---|---:|---:|---:|---|
+| `lines`                        | 3.125 MHz | 9,122 (41%) | +282.8 ns | 1032/1032 |
+| `lines`                        | **25 MHz** | 9,084 (41%) | **+11.0 ns** | 1032/1032 |
+| `matrix` (same knobs)          | 25 MHz | 7,517 (34%) | +14.2 ns | 1032/1032 |
+| `lines` + signed `div`/`mod` probe | 25 MHz | 11,811 (53%) | +9.8 ns | 1032/1032 (flow 91) + 1032/1032 + 520/520 MNIST (flow 90) |
+| `lines` + fast-path table      | 25 MHz | 9,723 (44%) | +10.5 ns | 1032/1032 + 520/520 MNIST |
+
+- **Zero combinational loops in every image** (the July 2x4 image had 103-node
+  loops through `wau_highway_router`), so TimeQuest analyses the mesh properly
+  and all corners close at 25 MHz, 8x the earlier /16 profile.
+- **Signed `div`/`mod` work on silicon** for the first time: the station now
+  waits for the declared latency, the generated `wau_timing.sdc` gives the
+  divider a 7-cycle multicycle path (TimeQuest: +151.7 ns), and the library's
+  unsigned zero arm -- which made Verilog divide *unsigned* -- is fixed.
+- **The fast path hung the board on its first trigger** (a self-hop and a
+  mutual-busy circular wait), now fixed and pinned by a testbench; the rebuilt
+  image passes, but gives no speedup on this kernel under `lines`.
+- **`lines` vs `matrix`:** +20.8% LEs, 32% fewer router hops at 2x2.
+- Per-trigger latency stays ~16 ms (JTAG-bound), so ops/s is unchanged by the
+  faster clock.
+
 ### Resource & timing
 Post-fit on EP4CE22F17C6 (Quartus Standard 25.1, 2×2 grid, int32, 4 ops):
 
@@ -984,11 +1047,13 @@ closure.
      collapse the mod/div to bit-selects and fit with room to spare.
   2. `wau_operation_alu.v` emits a purely combinational signed `div` whose
      32-bit settling time exceeds one 50 MHz period on Cyclone IV E, and
-     `wau_core_station.v` latches `alu_out_value` on the first cycle after
-     dispatch — so divide results are captured before the divider settles
-     and read back as garbage. The benchmark excludes `div` for this
-     reason; the upstream fix is to defer the result-latch to
-     `wait_cycles == 0` or to swap in a pipelined `LPM_DIVIDE`.
+     `wau_core_station.v` latched `alu_out_value` on the first cycle after
+     dispatch — so divide results were captured before the divider settled.
+     **Fixed 2026-11-17:** the station now waits for the declared latency,
+     `div`/`mod` get their own result register plus a generated multicycle
+     constraint, and a second bug (the expression's unsigned zero arm made the
+     divide unsigned) was fixed too; signed `div`/`mod` passed 1032/1032 on the
+     board at 25 MHz.
 - **Where the throughput goes.** Per-trigger wall-clock latency (~15 ms)
   is dominated by USB-Blaster JTAG round-trip, not by the WAU. The WAU
   itself completes a 2–3 stage flow in well under 20 cycles at 50 MHz
@@ -1001,7 +1066,8 @@ closure.
 See `ROADMAP.md` for the full plan. Recommended follow-ups now that observability/MMIO/CI/cache-policy basics are in place:
 1. closed-loop on-FPGA benchmarking that pushes new schedules through the MMIO bus without reflashing the bitstream,
 2. deepen the `waugen arch-search` reports (first simulation-side slice landed: ranked 2D/3D grid-shape/op-specialization/memory-split/DRAM candidates) with synthesis-tool-calibrated area/fmax numbers and board-measured scores,
-3. CW software reference parity across the wider operation set (currently calibrated against add/mul/max paths used by the example kernel).
+3. CW software reference parity across the remaining operations (`add`/`mul`/`max` and, since 2026-11-17, `div`/`mod` are board-validated; `sub`/`min`/bitwise/shift are not),
+4. registered/elastic router links to take the now loop-free mesh from 25 MHz to 50 MHz, and line-aware placement so the fast-path table pays off on the default `lines` fabric.
 
 ---
 

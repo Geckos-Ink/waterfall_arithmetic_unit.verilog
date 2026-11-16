@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -754,8 +755,24 @@ def build_fast_path_tables(
                 next_dst_fallback=next_dst_fallback,
             )
             key = (flow.flow_id, stage_index)
-            for producer in producer_indices:
-                pending[producer][key] = hop_stub
+            for producer in sorted(producer_indices):
+                # Never hand a result to the producing core itself: that core
+                # sits in its output state until the hop is accepted, so it can
+                # never be ready to take it (the RTL re-routes such a hop to the
+                # coordinator, but the entry would be pure wasted capacity).
+                dsts = [
+                    dst
+                    for dst in (hop_stub.next_dst_primary, hop_stub.next_dst_fallback)
+                    if dst != producer
+                ]
+                if not dsts:
+                    continue
+                if dsts == [hop_stub.next_dst_primary, hop_stub.next_dst_fallback]:
+                    pending[producer][key] = hop_stub
+                else:
+                    pending[producer][key] = dataclasses.replace(
+                        hop_stub, next_dst_primary=dsts[0], next_dst_fallback=dsts[0]
+                    )
 
     tables: list[CoreFastPathTable] = []
     for idx in range(core_count):

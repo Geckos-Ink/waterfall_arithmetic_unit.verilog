@@ -25,19 +25,22 @@ OPERATION_LIBRARY: dict[str, OperationTemplate] = {
     "mul": OperationTemplate(
         name="mul", opcode=0x03, latency=3, pipelined=True, verilog_expr="a * b"
     ),
+    # The zero-divisor arm must be signed: an unsigned `{DATA_WIDTH{1'b0}}`
+    # makes the whole conditional unsigned, and Verilog then evaluates `a / b`
+    # (and `a % b`) as an UNSIGNED divide -- wrong for any negative operand.
     "div": OperationTemplate(
         name="div",
         opcode=0x04,
         latency=8,
         pipelined=False,
-        verilog_expr="(b != 0) ? (a / b) : {DATA_WIDTH{1'b0}}",
+        verilog_expr="(b != 0) ? (a / b) : $signed({DATA_WIDTH{1'b0}})",
     ),
     "mod": OperationTemplate(
         name="mod",
         opcode=0x05,
         latency=8,
         pipelined=False,
-        verilog_expr="(b != 0) ? (a % b) : {DATA_WIDTH{1'b0}}",
+        verilog_expr="(b != 0) ? (a % b) : $signed({DATA_WIDTH{1'b0}})",
     ),
     "min": OperationTemplate(
         name="min", opcode=0x06, latency=1, pipelined=True, verilog_expr="(a < b) ? a : b"

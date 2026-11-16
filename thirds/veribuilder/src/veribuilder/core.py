@@ -112,6 +112,9 @@ class VerilogProject:
             path = root / file.path
             path.parent.mkdir(parents=True, exist_ok=True)
             content = self.header.apply(file.content) if file.verilog else file.content
-            path.write_text(content)
+            # Explicit UTF-8 + LF: emitted bytes must not depend on the host
+            # locale (cp1252 on Windows corrupts non-ASCII comment text) or on
+            # the platform newline convention.
+            path.write_bytes(content.encode("utf-8"))
             written.append(path)
         return written

@@ -9,11 +9,20 @@
 
 create_clock -name CLOCK_50 -period 20.000 [get_ports {CLOCK_50}]
 
-# The WAU/JTAG logic uses bit 3 of a board-clock divider (/16, 3.125 MHz).
-# Constrain the actual sequential domain instead of pretending the large mesh
-# closes at 50 MHz; hardware benchmarks reject any watchdog expiry as a fault.
-create_generated_clock -name WAU_CLK -source [get_ports {CLOCK_50}] -divide_by 16 \
-    [get_registers {*wau_clock_divider[3]}]
+# The WAU/JTAG logic runs from bit (LOG2-1) of a board-clock divider, i.e.
+# CLOCK_50 / 2**LOG2 (default LOG2=4: /16, 3.125 MHz). build_cw_stress.ps1
+# -ClockDivLog2 exports WAU_BOARD_CLOCK_DIVIDE_LOG2 for the whole Quartus flow
+# and sets the matching VERILOG_MACRO, so this constraint always describes the
+# divider the RTL actually uses. Hardware benchmarks reject any watchdog expiry
+# as a fault, so a too-fast profile fails loudly rather than silently.
+set wau_div_log2 4
+if {[info exists ::env(WAU_BOARD_CLOCK_DIVIDE_LOG2)]} {
+    set wau_div_log2 $::env(WAU_BOARD_CLOCK_DIVIDE_LOG2)
+}
+set wau_div_bit [expr {$wau_div_log2 - 1}]
+create_generated_clock -name WAU_CLK -source [get_ports {CLOCK_50}] \
+    -divide_by [expr {1 << $wau_div_log2}] \
+    [get_registers "*wau_clock_divider\[$wau_div_bit\]"]
 
 # vJTAG / sld_virtual_jtag adds its own JTAG clock + altera_reserved_tck.
 # Pull it in as a constrained 10 MHz clock if the auto-derivation misses it.

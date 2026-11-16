@@ -408,3 +408,78 @@ class CWCompilerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StationProgramPragmaTests(unittest.TestCase):
+    """`@wau station_program` / `station_program_table_bits` reach
+    `compiler.station_program` with CLI > pragma > base-config precedence, and
+    a kernel that never mentions them keeps the base config untouched."""
+
+    def _merge(self, program: str, base_payload: dict[str, object], **kwargs: object):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            base_path = td_path / "base.json"
+            out_path = td_path / "out.json"
+            base_path.write_text(json.dumps(base_payload, indent=2) + "\n")
+            flow, _program = merge_cw_into_config(
+                base_config_path=base_path,
+                out_config_path=out_path,
+                program=program,
+                flow_id=73,
+                name="cw_station_program",
+                entry_x=0,
+                entry_y=0,
+                replace_existing=False,
+                program_replicas=1,
+                program_max_parallel_flows=1,
+                **kwargs,
+            )
+            return flow, json.loads(out_path.read_text())
+
+    def test_pragma_enables_fast_path_table(self) -> None:
+        program = (
+            "// @wau station_program=on\n"
+            "// @wau station_program_table_bits=3\n"
+            + _base_program_without_wau_pragmas()
+        )
+        flow, payload = self._merge(program, _base_payload())
+        self.assertEqual(
+            payload["compiler"]["station_program"], {"enabled": True, "table_bits": 3}
+        )
+        hints = flow["cw_hints"]
+        self.assertEqual(hints["station_program_compiled"], True)
+        self.assertEqual(hints["station_program_source"], "pragma")
+        self.assertEqual(hints["station_program_table_bits_compiled"], 3)
+        self.assertEqual(hints["station_program_table_bits_source"], "pragma")
+
+    def test_cli_overrides_pragma_and_keeps_other_base_keys(self) -> None:
+        base = _base_payload()
+        base["compiler"]["station_program"] = {"enabled": True, "table_bits": 6}
+        program = "// @wau station_program=on\n" + _base_program_without_wau_pragmas()
+        flow, payload = self._merge(program, base, station_program=False)
+        self.assertEqual(
+            payload["compiler"]["station_program"], {"enabled": False, "table_bits": 6}
+        )
+        self.assertEqual(flow["cw_hints"]["station_program_source"], "cli")
+        self.assertNotIn("station_program_table_bits_source", flow["cw_hints"])
+
+    def test_no_pragma_leaves_base_config_untouched(self) -> None:
+        flow, payload = self._merge(_base_program_without_wau_pragmas(), _base_payload())
+        self.assertNotIn("station_program", payload["compiler"])
+        self.assertNotIn("station_program_source", flow["cw_hints"])
+
+    def test_rejects_invalid_values(self) -> None:
+        with self.assertRaisesRegex(
+            CWCompilerError, r"Invalid @wau station_program value 'yes' at line 1"
+        ):
+            parse_cw_program("// @wau station_program=yes\nvoid main() {}")
+        with self.assertRaisesRegex(
+            CWCompilerError, r"station_program_table_bits must be <= 8 \(line 1\)"
+        ):
+            parse_cw_program("// @wau station_program_table_bits=9\nvoid main() {}")
+        with self.assertRaisesRegex(CWCompilerError, r"must be in \[1, 8\]"):
+            self._merge(
+                _base_program_without_wau_pragmas(),
+                _base_payload(),
+                station_program_table_bits=0,
+            )

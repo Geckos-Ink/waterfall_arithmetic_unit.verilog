@@ -26,6 +26,7 @@ set_global_assignment -name RESERVE_DCLK_AFTER_CONFIGURATION "USE AS REGULAR IO"
 
 # SDC + Verilog search paths
 set_global_assignment -name SDC_FILE wau_de0_nano_basic.sdc
+set_global_assignment -name SDC_FILE wau_rtl/wau_timing.sdc
 set_global_assignment -name SEARCH_PATH rtl
 set_global_assignment -name SEARCH_PATH wau_rtl
 
@@ -43,6 +44,7 @@ set_global_assignment -name VERILOG_FILE wau_rtl/wau_operation_alu.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_neighbor_forward.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_highway_router.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_highway_mesh.v
+set_global_assignment -name VERILOG_FILE wau_rtl/wau_highway_contract.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_core_station.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_core.v
 set_global_assignment -name VERILOG_FILE wau_rtl/wau_coordinator.v
@@ -185,3 +187,7 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_CS_N
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SADDR
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SCLK
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SDAT
+
+# WAU/JTAG clock divider (CLOCK_50 / 2**N). build*.ps1 rewrite this per build;
+# wau_de0_nano_basic.sdc reads the same value from WAU_BOARD_CLOCK_DIVIDE_LOG2.
+set_global_assignment -name VERILOG_MACRO "WAU_BOARD_CLOCK_DIVIDE_LOG2=4"

@@ -204,7 +204,7 @@ def select_replay_candidates(
 def build_replay_plan(summary_path: Path, mode: str) -> tuple[ReplayCandidate, ...]:
     if not summary_path.exists():
         raise ReplayPlanError(f"tuning summary not found: {summary_path}")
-    return select_replay_candidates(parse_tuning_summary(summary_path.read_text()), mode)
+    return select_replay_candidates(parse_tuning_summary(summary_path.read_text(encoding="utf-8")), mode)
 
 
 def _as_float(value: str) -> float:

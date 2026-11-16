@@ -506,7 +506,7 @@ def run_arch_search(
     base_config_path: Path, *, max_candidates: int | None = None
 ) -> ArchSearchReport:
     try:
-        base_payload = json.loads(base_config_path.read_text())
+        base_payload = json.loads(base_config_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ArchSearchError(f"Config file not found: {base_config_path}") from exc
     except json.JSONDecodeError as exc:
@@ -588,7 +588,9 @@ def run_arch_search(
     }
 
     return ArchSearchReport(
-        base_config_path=str(base_config_path),
+        # POSIX spelling keeps the report bytes host-independent (the v1
+        # report hash is pinned; Windows backslashes would change it).
+        base_config_path=Path(base_config_path).as_posix(),
         project_name=base_config.project_name,
         device_preset=preset.name,
         device_part=preset.part,
@@ -657,15 +659,33 @@ _DEFAULT_FIT_TOLERANCE = 0.10
 _COORD_MAX_IN_FLIGHT = 16  # schema ceiling for coordinator.max_in_flight
 
 
+def _workload_concurrency(config) -> int:
+    """How many flow instances the workload can actually have resident at
+    once -- the automatic ceiling for the coordinator in-flight sweep.
+
+    Each program contributes ``min(max_parallel_flows, replicas * len(flows))``
+    (its replicas are real repeated inputs, and the tagged coordinator can hold
+    several inputs of the same flow id at once), and every flow no program
+    covers contributes one instance. A one-flow streaming workload therefore
+    gets a real ceiling from ``replicas``/``max_parallel_flows`` instead of
+    collapsing to depth 1 as the old declared-flow-count model did.
+    """
+    covered: set[int] = set()
+    depth = 0
+    for program in config.programs:
+        depth += min(program.max_parallel_flows, program.replicas * len(program.flow_ids))
+        covered.update(program.flow_ids)
+    depth += sum(1 for flow in config.flows if flow.flow_id not in covered)
+    return max(1, depth)
+
+
 def _fit_max_in_flight_values(base_mif: int, num_flows: int) -> tuple[int, ...]:
     """Coordinator in-flight depths worth trying for a workload.
 
-    The v1 fit workload model uses declared flow count as its automatic
-    concurrency ceiling. Tagged RTL can also overlap repeated inputs for one
-    flow, but that stream depth is not inferable from a config containing one
-    scheduled instance; callers can supply ``max_in_flight_values`` explicitly.
-    Within that limitation, sweep ``1``, powers of two, the base value, and the
-    flow-count ceiling, bounded by the schema maximum.
+    ``num_flows`` is the workload's concurrency ceiling -- normally
+    ``_workload_concurrency`` (program replicas included); callers can still
+    pin ``max_in_flight_values`` explicitly. Sweep ``1``, powers of two, the
+    base value, and that ceiling, bounded by the schema maximum.
     """
     cap = min(_COORD_MAX_IN_FLIGHT, max(1, num_flows))
     values = {1, cap, max(1, min(base_mif, cap))}
@@ -801,7 +821,7 @@ def run_fit_search(
     reclaiming the LUTs unused in-flight slots would cost).
     """
     try:
-        base_payload = json.loads(base_config_path.read_text())
+        base_payload = json.loads(base_config_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ArchSearchError(f"Config file not found: {base_config_path}") from exc
     except json.JSONDecodeError as exc:
@@ -832,7 +852,7 @@ def run_fit_search(
 
     if max_in_flight_values is None:
         mif_values = _fit_max_in_flight_values(
-            base_config.coordinator.max_in_flight, len(base_config.flows)
+            base_config.coordinator.max_in_flight, _workload_concurrency(base_config)
         )
     else:
         mif_values = tuple(sorted(set(max_in_flight_values)))
@@ -910,7 +930,9 @@ def run_fit_search(
     }
 
     return FitReport(
-        base_config_path=str(base_config_path),
+        # POSIX spelling keeps the report bytes host-independent (the v1
+        # report hash is pinned; Windows backslashes would change it).
+        base_config_path=Path(base_config_path).as_posix(),
         project_name=base_config.project_name,
         device_preset=preset.name,
         device_part=preset.part,
@@ -931,7 +953,7 @@ def emit_fit_config(
     device_preset: str | None = None,
 ) -> dict[str, Any]:
     """Rebuild the concrete, buildable config payload for one fit candidate."""
-    base_payload = json.loads(base_config_path.read_text())
+    base_payload = json.loads(base_config_path.read_text(encoding="utf-8"))
     if device_preset is not None:
         base_payload.setdefault("device", {})["preset"] = device_preset
     heavy_ops, light_ops = _heavy_op_names(base_payload)

@@ -172,6 +172,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional lowering-profile override for CW lowering shape (default: @wau pragma or reference)",
     )
     cw.add_argument(
+        "--station-program",
+        choices=["on", "off"],
+        default=None,
+        help=(
+            "Enable/disable the per-core fast-path table (compiler.station_program.enabled); "
+            "default: @wau station_program pragma, else the base config"
+        ),
+    )
+    cw.add_argument(
+        "--station-program-table-bits",
+        type=int,
+        default=None,
+        help=(
+            "Per-core fast-path table size as log2 entries, 1..8 "
+            "(default: @wau station_program_table_bits pragma, else the base config)"
+        ),
+    )
+    cw.add_argument(
         "--base-config",
         required=True,
         type=Path,
@@ -529,6 +547,8 @@ def _run_compile_cw(
     program_replicas: int,
     program_max_parallel_flows: int | None,
     program_load_balance: str | None,
+    station_program: str | None = None,
+    station_program_table_bits: int | None = None,
 ) -> int:
     entry_x, entry_y, entry_z = _parse_entry(entry)
     resolved_name = name or f"cw_flow_{flow_id}"
@@ -554,6 +574,8 @@ def _run_compile_cw(
         program_replicas=program_replicas,
         program_max_parallel_flows=program_max_parallel_flows,
         program_load_balance=program_load_balance,
+        station_program=None if station_program is None else station_program == "on",
+        station_program_table_bits=station_program_table_bits,
     )
 
     print(f"Compiled .cw program into flow {flow_id} ({resolved_name})")
@@ -672,12 +694,12 @@ def _run_arch_search(
     report = run_arch_search(config_path, max_candidates=max_candidates)
 
     out_report.parent.mkdir(parents=True, exist_ok=True)
-    out_report.write_text(json.dumps(report.to_json(), indent=2) + "\n")
+    out_report.write_text(json.dumps(report.to_json(), indent=2) + "\n", encoding="utf-8")
 
     summary = format_report_text(report, top=top)
     if out_summary is not None:
         out_summary.parent.mkdir(parents=True, exist_ok=True)
-        out_summary.write_text(summary + "\n")
+        out_summary.write_text(summary + "\n", encoding="utf-8")
 
     print(summary)
     print(f"Wrote arch-search report: {out_report}")
@@ -726,19 +748,19 @@ def _run_fit_config(args) -> int:
     if args.program_file is not None:
         # Compile the .cw into a base config sized to the max grid so lane
         # parallelism is not capped below the largest candidate we consider.
-        base_payload = json.loads(args.base_config.read_text())
+        base_payload = json.loads(args.base_config.read_text(encoding="utf-8"))
         base_payload.setdefault("device", {})["preset"] = args.device
         base_payload["device"].setdefault("grid", {})
         base_payload["device"]["grid"] = {"x": gx, "y": gy, "z": gz}
         tmp_dir = tempfile.TemporaryDirectory(prefix="wau_fit_")
         tmp_path = Path(tmp_dir.name)
         staged_base = tmp_path / "fit_base.json"
-        staged_base.write_text(json.dumps(base_payload, indent=2) + "\n")
+        staged_base.write_text(json.dumps(base_payload, indent=2) + "\n", encoding="utf-8")
         merged = tmp_path / "fit_workload.json"
         merge_cw_into_config(
             base_config_path=staged_base,
             out_config_path=merged,
-            program=args.program_file.read_text(),
+            program=args.program_file.read_text(encoding="utf-8"),
             flow_id=args.flow_id,
             name=f"fit_flow_{args.flow_id}",
             entry_x=0,
@@ -787,11 +809,11 @@ def _run_fit_config(args) -> int:
 
         if args.out_report is not None:
             args.out_report.parent.mkdir(parents=True, exist_ok=True)
-            args.out_report.write_text(json.dumps(report.to_json(), indent=2) + "\n")
+            args.out_report.write_text(json.dumps(report.to_json(), indent=2) + "\n", encoding="utf-8")
             print(f"Wrote fit-config report: {args.out_report}")
         if args.out_summary is not None:
             args.out_summary.parent.mkdir(parents=True, exist_ok=True)
-            args.out_summary.write_text(summary + "\n")
+            args.out_summary.write_text(summary + "\n", encoding="utf-8")
             print(f"Wrote fit-config summary: {args.out_summary}")
 
         chosen_id = args.candidate_id or (
@@ -812,7 +834,7 @@ def _run_fit_config(args) -> int:
                 return 1
             payload = emit_fit_config(config_path, chosen_id, device_preset=args.device)
             args.out_config.parent.mkdir(parents=True, exist_ok=True)
-            args.out_config.write_text(json.dumps(payload, indent=2) + "\n")
+            args.out_config.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             grid = payload.get("device", {}).get("grid", {})
             label = f"candidate {chosen_id}" if args.candidate_id else f"recommended ({args.emit})"
             print(f"Wrote {label} config: {args.out_config}")
@@ -875,7 +897,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.program is not None:
                 program = args.program
             else:
-                program = args.program_file.read_text()
+                program = args.program_file.read_text(encoding="utf-8")
             return _run_compile_pseudoc(
                 program=program,
                 flow_id=args.flow_id,
@@ -890,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.program is not None:
                 program = args.program
             else:
-                program = args.program_file.read_text()
+                program = args.program_file.read_text(encoding="utf-8")
             return _run_compile_cw(
                 program=program,
                 flow_id=args.flow_id,
@@ -910,16 +932,18 @@ def main(argv: list[str] | None = None) -> int:
                 program_replicas=args.program_replicas,
                 program_max_parallel_flows=args.program_max_parallel_flows,
                 program_load_balance=args.program_load_balance,
+                station_program=args.station_program,
+                station_program_table_bits=args.station_program_table_bits,
             )
         if args.command == "cw-eval":
-            program = args.program if args.program is not None else args.program_file.read_text()
+            program = args.program if args.program is not None else args.program_file.read_text(encoding="utf-8")
             return _run_cw_eval(
                 program=program,
                 convert=args.convert,
                 as_json=args.json,
             )
         if args.command == "cw-lint":
-            program = args.program if args.program is not None else args.program_file.read_text()
+            program = args.program if args.program is not None else args.program_file.read_text(encoding="utf-8")
             return _run_cw_lint(
                 program=program,
                 compile_template=args.compile_template,

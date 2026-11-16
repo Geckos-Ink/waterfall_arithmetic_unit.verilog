@@ -13,6 +13,78 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-11-17)
+Implemented this cycle (board-closing slice, verified on the live DE0-Nano):
+
+- **The router combinational loop is gone.** Quartus had reported 103-node
+  loops through `wau_highway_router`: arbitration let any input structurally
+  pick any output, including turns `route_dir` never takes (U-turns; Y->X and
+  Z->X/Y under `matrix`), which closed neighbouring routers' valid/ready nets
+  into a ring. A per-topology turn-legality mask (`_HIGHWAY_TURN_RULES`) removes
+  exactly those dead paths. Simulation timing is cycle-identical, and every
+  board image built this cycle (`lines` and `matrix`) reports zero loops.
+- **25 MHz WAU clock, timing-closed.** With the loop gone TimeQuest analyses the
+  mesh properly: 2x2 `mesh_stress.cw` images close setup and hold at every
+  corner at `CLOCK_50/2` (worst setup +9.8 to +14.2 ns), 8x the earlier /16
+  profile. New `-ClockDivLog2` board-build switch drives the RTL macro and the
+  SDC's `WAU_CLK` from one value. Board record:
+  `benchmarks/de0_nano_lines_fabric_benchmark.txt`.
+- **Signed `div`/`mod` work on silicon** (closes the "combinational divide
+  latched too early" bug). Three defects: the station sampled the ALU one clock
+  after dispatch (now: when the declared latency expires); the library's
+  unsigned zero arm made Verilog divide *unsigned* (wrong for every negative
+  operand, in iverilog too); `cw_reference` floored instead of truncating.
+  Multi-cycle ops now write their own `y_multi` register and the generator
+  emits `wau_timing.sdc` with a matching multicycle exception (TimeQuest: setup
+  end 7, +151.7 ns on the divider path). A probe flow passed 1032/1032
+  mixed-sign cases on the board.
+- **Fast-path deadlock found on silicon and fixed.** The first board run of the
+  per-core fast-path table hung on its first trigger: CW lowering put
+  consecutive stages on one core (a self-hop), and two cores can also hop into
+  each other while both are busy. Stations now re-address an unaccepted hop to
+  the coordinator after one cycle, and the table never targets the producer;
+  `tb_wau_station_program_crossfire.v` times out without the rule. The rebuilt
+  image passes 1032/1032 + 520/520 MNIST.
+- **First `lines` board calibration (2x2, identical knobs):** `lines` 9,084 LEs
+  vs `matrix` 7,517 (+20.8%) and ~3.2 ns less slack, but 32% fewer router hops.
+  The earlier "materially cheaper" claim is withdrawn for this size.
+- **Board flow caught up with the generator:** `wau_highway_contract.v` was
+  missing from the Quartus project (nothing generated since 2026-07-27 could
+  synthesize), the contract counters are now wired to MMIO `0x18`-`0x1A`, and
+  `-Topology`/`-StationProgram`/`-KeepBaseFlows`/`-Label` let one script build
+  every variant. Compiles use Quartus Lite 25.1 (the Standard evaluation has
+  expired).
+- **Smaller items:** `@wau station_program=on|off` and
+  `station_program_table_bits` pragmas (+ `compile-cw` flags); `fit-config`'s
+  automatic `max_in_flight` ceiling now counts program replicas
+  (`_workload_concurrency`); negative immediates render as legal Verilog
+  (`-32'sd37`, previously `32'sd-37`); generator file I/O is UTF-8/LF on every
+  host (cp1252 had corrupted emitted comments on Windows); `arch-search`
+  reports use POSIX paths so the pinned v1 hash also holds on Windows; the
+  `wau_top` hub nets are declared before use (Icarus 13 rejected the old order).
+- **Benchmark log refreshed honestly.** With CI's pinned knobs the example
+  benchmark measures `exec_latency_cycles_avg=68.50`, makespan 84 -- identical
+  on the 2026-08-01 commit that introduced it (full-replica scheduling), so not
+  a regression of this cycle; the tracked log still showed the pre-2026-08-01
+  68.00 / 42.
+
+Follow-ups this opens:
+
+- **Line-aware placement for the fast path.** On `mesh_stress.cw` 2x2, 29 of
+  30 table entries cross highway lines, so under `lines` the board shows no
+  speedup (router counters match the disabled image). Place consecutive stages
+  on one line when `station_program` is enabled, and stop allocating table
+  capacity to cross-line-only hops.
+- **Registered/elastic router links** to go from 25 MHz to 50 MHz and to keep
+  timing closed on longer lines (the unregistered critical path grows with line
+  length; 2x4 and larger have not been re-timed).
+- **Calibrate `lines` vs `matrix` on larger and non-power-of-two grids**, where
+  the matrix router's per-port `LPM_DIVIDE` should dominate.
+- **Measure fast-path speedup on silicon.** The JTAG round trip (~16 ms per
+  trigger) hides cycle-level gains; a cycle counter in MMIO or a burst loader
+  is needed to see them.
+- Software-reference parity for `sub`/`min`/bitwise/shift on hardware goldens.
+
 ## Progress Update (2026-08-01)
 Implemented this cycle (tagged pipeline occupancy + truthful scheduling):
 

@@ -135,6 +135,8 @@ programmatically as `Interpreter.convert(value, dtype)`.
 // @wau lowering_profile=latency_optimized
 // @wau program_priority=4
 // @wau program_load_balance=least_busy
+// @wau station_program=on
+// @wau station_program_table_bits=5
 ```
 
 Pragma values must be single tokens. Duplicate keys are rejected. Invalid
@@ -151,6 +153,16 @@ Supported values:
   `throughput_optimized`
 - `program_priority`: integer >= 1
 - `program_load_balance`: `least_busy` or `round_robin`
+- `station_program`: `on` or `off` -- writes
+  `compiler.station_program.enabled` (the per-core fast-path table)
+- `station_program_table_bits`: integer in `[1, 8]` -- writes
+  `compiler.station_program.table_bits` (`2**N` entries per core)
+
+The two `station_program*` pragmas follow the same precedence as every other
+pragma (`compile-cw --station-program on|off` /
+`--station-program-table-bits N` win over the pragma, which wins over the base
+config). When neither the CLI nor a pragma mentions them, the base config's
+`compiler.station_program` is left untouched and no `cw_hints` entry is added.
 
 ## RTL-Lowering Template
 

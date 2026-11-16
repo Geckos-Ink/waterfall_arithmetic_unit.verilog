@@ -1,0 +1,351 @@
+{
+  "schema": "de0_nano_lines_fabric_v1",
+  "toolchain": "Quartus Prime Lite 25.1std.0 Build 1129",
+  "device": "EP4CE22F17C6",
+  "runs": {
+    "mesh_stress_2x2_lines_div16_board": {
+      "timestamp": "2026-11-16T23:11:41Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_lines_div16_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 69.15963007640347,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.014443798449614997,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 35088,
+        "stalls": 0,
+        "forwards": 17544,
+        "local_delivered": 17544,
+        "cache_hits": 44,
+        "cache_lookups": 17544,
+        "hit_rate": 0.0025079799361605107
+      },
+      "image": "lines_div16"
+    },
+    "mesh_stress_2x2_lines_div2_board": {
+      "timestamp": "2026-11-16T23:14:10Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_lines_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 67.53484719588447,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.014807170542631204,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 35088,
+        "stalls": 0,
+        "forwards": 17544,
+        "local_delivered": 17544,
+        "cache_hits": 44,
+        "cache_lookups": 17544,
+        "hit_rate": 0.0025079799361605107
+      },
+      "image": "lines_div2"
+    },
+    "div_probe_2x2_div2_board": {
+      "timestamp": "2026-11-16T23:22:55Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_divprobe_div2_merged.json",
+      "flow_id": 91,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 75.05454545454545,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.013308139534880562,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 14448,
+        "stalls": 0,
+        "forwards": 10320,
+        "local_delivered": 4128,
+        "cache_hits": 16,
+        "cache_lookups": 4128,
+        "hit_rate": 0.003875968992248062
+      },
+      "image": "divprobe_div2"
+    },
+    "mesh_stress_2x2_divprobe_div2_board": {
+      "timestamp": "2026-11-16T23:23:10Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_divprobe_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 69.96610169491525,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.014292635658914728,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 35088,
+        "stalls": 0,
+        "forwards": 17544,
+        "local_delivered": 17544,
+        "cache_hits": 44,
+        "cache_lookups": 17544,
+        "hit_rate": 0.0025079799361605107
+      },
+      "image": "divprobe_div2"
+    },
+    "mesh_stress_2x2_divprobe_div2_mnist": {
+      "timestamp": "2026-11-16T23:23:47Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_divprobe_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 512,
+      "random_range": 255,
+      "operand_source": "mnist",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 520,
+      "pass_count": 520,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "mnist": 512
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "mnist": 512
+      },
+      "throughput_ops_per_s": 65.8978583195774,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.015175000000006269,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 17680,
+        "stalls": 0,
+        "forwards": 8840,
+        "local_delivered": 8840,
+        "cache_hits": 14,
+        "cache_lookups": 8840,
+        "hit_rate": 0.001583710407239819
+      },
+      "image": "divprobe_div2"
+    },
+    "mesh_stress_2x2_fastpath_div2_board": {
+      "timestamp": "2026-11-16T23:40:19Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_fastpath_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 74.20723376717166,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.013460271317832615,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 35088,
+        "stalls": 0,
+        "forwards": 17544,
+        "local_delivered": 17544,
+        "cache_hits": 44,
+        "cache_lookups": 17544,
+        "hit_rate": 0.0025079799361605107
+      },
+      "image": "fastpath_div2"
+    },
+    "mesh_stress_2x2_fastpath_div2_mnist": {
+      "timestamp": "2026-11-16T23:40:27Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_fastpath_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 512,
+      "random_range": 255,
+      "operand_source": "mnist",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 520,
+      "pass_count": 520,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "mnist": 512
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "mnist": 512
+      },
+      "throughput_ops_per_s": 74.28571428571429,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.013461538461538462,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 17680,
+        "stalls": 0,
+        "forwards": 8840,
+        "local_delivered": 8840,
+        "cache_hits": 14,
+        "cache_lookups": 8840,
+        "hit_rate": 0.001583710407239819
+      },
+      "image": "fastpath_div2"
+    },
+    "mesh_stress_2x2_matrix_div2_board": {
+      "timestamp": "2026-11-16T23:43:18Z",
+      "host": "localhost",
+      "port": 2540,
+      "config": "build/cw_stress_2x2_matrix_div2_merged.json",
+      "flow_id": 90,
+      "seed": 12648430,
+      "random_iters": 1024,
+      "random_range": 1023,
+      "operand_source": "random",
+      "mnist_images": "datasets/mnist/t10k-images-idx3-ubyte.gz",
+      "total_cases": 1032,
+      "pass_count": 1032,
+      "pass_ratio": 1.0,
+      "execution_status": "pass",
+      "aborted_on_timeout": false,
+      "pass_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "total_by_kind": {
+        "golden": 8,
+        "random": 1024
+      },
+      "throughput_ops_per_s": 74.04749946183566,
+      "latency_s": {
+        "min": 0.0,
+        "p50": 0.01599999999598367,
+        "mean": 0.013504844961245498,
+        "p95": 0.01600000000325963,
+        "max": 0.0319999999992433
+      },
+      "obs_delta": {
+        "hops": 51600,
+        "stalls": 0,
+        "forwards": 16512,
+        "local_delivered": 35088,
+        "cache_hits": 44,
+        "cache_lookups": 17544,
+        "hit_rate": 0.0025079799361605107
+      },
+      "image": "matrix_div2"
+    }
+  }
+}

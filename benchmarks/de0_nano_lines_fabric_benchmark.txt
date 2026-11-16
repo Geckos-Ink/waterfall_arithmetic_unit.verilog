@@ -1,0 +1,120 @@
+================================================================================
+DE0-Nano live-board benchmark - loop-free per-line fabric at 25 MHz
+================================================================================
+Captured 2026-11-16 23:11-23:43 UTC on a Terasic DE0-Nano (Intel Cyclone IV E,
+EP4CE22F17C6) over USB-Blaster + Altera virtual JTAG. Every board result is
+validated bit-exact against waugen.cw_reference; a watchdog expiry aborts the
+run as a circuit fault (never reported as throughput).
+
+This is the first board calibration of the generator's current fabric: the
+per-line `lines` highway (the default since 2026-07-28), the highway contract
+bus, signed div/mod, and the per-core fast-path table. All earlier board
+records were built on the `matrix` fabric with a /16 (3.125 MHz) WAU clock.
+
+--------------------------------------------------------------------------------
+Toolchain
+--------------------------------------------------------------------------------
+Synthesis/fit/STA : Quartus Prime Lite 25.1std.0 Build 1129 (C:\altera_lite\25.1std)
+Programmer + vJTAG: Quartus Prime Lite 25.1 quartus_pgm / quartus_stp
+The requested Standard 25.1 install (C:\altera_standard\25.1std) still refuses
+to compile - "Error (292037): Your 30-day evaluation period has expired" - so
+every image below was compiled with the free Lite edition of the same release.
+
+--------------------------------------------------------------------------------
+Changes under test (all in the generator, nothing hand-edited)
+--------------------------------------------------------------------------------
+1. Router turn-legality mask (`_HIGHWAY_TURN_RULES`): arbitration can no
+   longer select a turn `route_dir` never produces (U-turns; Y->X, Z->X/Y under
+   matrix). Those dead paths closed the 103-node combinational loop Quartus
+   reported through wau_highway_router. Simulation timing is unchanged.
+2. Multi-cycle ALU ops: the station takes the ALU output only when the declared
+   latency expires (it used to keep the value sampled one clock after
+   dispatch); div/mod write a separate y_multi register and the generator emits
+   wau_timing.sdc with a matching multicycle exception (setup 7 / hold 6).
+3. Signed div/mod: the library expression's unsigned zero arm made Verilog
+   evaluate the divide UNSIGNED, and cw_reference floored instead of
+   truncating. Both fixed.
+4. Fast-path deadlock: a station could wait forever on a self-hop or on a peer
+   that was itself waiting (see "Fast-path image" below). Fixed in RTL and in
+   the table builder.
+5. Board flow: wau_highway_contract.v + wau_timing.sdc added to the project,
+   contract counters wired to MMIO 0x18-0x1A, -ClockDivLog2 clock profiles.
+
+--------------------------------------------------------------------------------
+Images (all 2x2, CWs/stress/mesh_stress.cw flow 90, lane_parallelism=2,
+max_in_flight=2, placement=balance, profile=throughput_optimized, replicas=2,
+add/mul/max board base unless noted; WAU clock = CLOCK_50 / 2**ClockDivLog2)
+--------------------------------------------------------------------------------
+image           fabric  clock    LEs (of 22,320)  regs   9b-mult  loops  WAU_CLK setup slack (S85/S0/F0)  hold (S85)
+lines_div16     lines   3.125MHz  9,122 (41%)     5,106  24/132   0      +282.770 / +286.508 / +298.083   +0.357
+lines_div2      lines   25 MHz    9,084 (41%)     5,103  24/132   0       +11.028 /  +14.092 /  +23.057   +0.357
+matrix_div2     matrix  25 MHz    7,517 (34%)     4,657  24/132   0       +14.205 /  +16.670 /  +24.896   +0.356
+divprobe_div2   lines   25 MHz   11,811 (53%)     5,295  24/132   0        +9.816 /  +12.886 /  +22.222   +0.357
+fastpath_div2   lines   25 MHz    9,723 (44%)     5,297  24/132   0       +10.535 /  +13.614 /  +23.072   +0.357
+
+All five close setup and hold at every corner with zero combinational loops
+(the 2026-07-13 profiled 2x4 matrix image reported several 103-node loops).
+The 25 MHz profile is 8x the clock of every earlier board record.
+
+divprobe_div2 adds div/mod to core (1,1) only (core_capabilities in
+host/config/wau_de0_nano_cw_div_probe_base.json) plus a probe flow 91:
+  acc = a * -37;  acc = acc / b;  acc = acc % 13;  acc = acc + b
+TimeQuest confirms the generated exception is applied: op_a -> y_multi reports
+"Multicycle - Setup End: 7" with +151.688 ns slack, i.e. the 32-bit divider
+needs ~128 ns and would miss a single 40 ns cycle by ~88 ns. Only 32 y_multi
+registers exist: the capability profile removed the divider from the other
+three cores.
+
+--------------------------------------------------------------------------------
+Live runs (seed 0xC0FFEE; random operands uniform in [-range, +range])
+--------------------------------------------------------------------------------
+image          flow  operands            pass        ops/s  p50/p95 ms  hops    stalls  fwd     deliv   cache h/l
+lines_div16    90    8 golden+1024 rand  1032/1032   69.2   16 / 16     35,088  0       17,544  17,544  44/17,544
+lines_div2     90    8 golden+1024 rand  1032/1032   67.5   16 / 16     35,088  0       17,544  17,544  44/17,544
+divprobe_div2  91    8 golden+1024 rand  1032/1032   75.1   16 / 16     14,448  0       10,320   4,128  16/4,128
+divprobe_div2  90    8 golden+1024 rand  1032/1032   70.0   16 / 16     35,088  0       17,544  17,544  44/17,544
+divprobe_div2  90    8 golden+512 MNIST   520/520    65.9   16 / 16     17,680  0        8,840   8,840  14/8,840
+fastpath_div2  90    8 golden+1024 rand  1032/1032   74.2   16 / 16     35,088  0       17,544  17,544  44/17,544
+fastpath_div2  90    8 golden+512 MNIST   520/520    74.3   16 / 16     17,680  0        8,840   8,840  14/8,840
+matrix_div2    90    8 golden+1024 rand  1032/1032   74.0   16 / 16     51,600  0       16,512  35,088  44/17,544
+
+Random range is 1023 for the random rows (so div/mod see mixed signs and
+zero divisors); MNIST rows stream t10k image bytes centred to [-128, 127].
+
+--------------------------------------------------------------------------------
+Findings
+--------------------------------------------------------------------------------
+- The WAU domain closes timing at 25 MHz on this board for the first time.
+  Per-trigger wall-clock latency stays ~16 ms because it is dominated by the
+  USB-Blaster JTAG round trip, not by the WAU, so ops/s does not move with the
+  clock; the gain is signoff-clean timing headroom, not host throughput.
+- Signed div/mod run correctly on silicon (1032/1032 on probe flow 91), the
+  first board run that includes them. Before these fixes the probe flow failed
+  8/12 mixed-sign cases even in iverilog.
+- `lines` vs `matrix` at 2x2, identical knobs: `lines` costs +1,567 LEs
+  (+20.8%) and ~3.2 ns of worst-case slack, and moves 32% fewer router hops
+  (34 vs 50 per case). At 2x2 with power-of-two GRID_X the matrix router has no
+  divider and its edge ports tie off, while `lines` pays for one coordinator
+  hub per line per plane, a contract bus per line, and the hub demux in
+  wau_top. The "per-line highways are materially cheaper" claim is therefore
+  NOT true at this size; it remains unmeasured for larger or non-power-of-two
+  grids, where the matrix router's per-port LPM_DIVIDE dominates.
+- Fast-path image, first attempt: hung on golden case 1. The router stall
+  counter climbed past 50 million while only 15 packets were delivered. The
+  same hang reproduced in iverilog: CW lowering placed consecutive stages on one
+  core, so the station waited in ST_OUT for its own idle port. Two cores
+  fast-pathing into each other while both busy deadlock the same way.
+  After the fix (stations re-address an unaccepted hop to the coordinator after
+  one cycle; the table never targets the producer), the rebuilt image passed
+  1032/1032 random and 520/520 MNIST.
+- The fast path brings no speedup on this kernel under `lines`: 29 of its 30
+  table entries cross highway lines (`balance` placement alternates rows), so
+  the coordinator absorbs them, and router counters match the table-disabled
+  image exactly. Line-aware placement/table allocation is required before the
+  fast path can pay off on `lines`.
+- Note for comparisons with benchmarks/de0_nano_mesh_stress_benchmark.txt: that
+  record used lane_parallelism=4 (27-node flow) and the matrix fabric; these
+  runs use lane_parallelism=2, so hop/case and cache figures are not
+  comparable across the two records.
+
+Per-run JSON: benchmarks/de0_nano_lines_fabric_benchmark.json

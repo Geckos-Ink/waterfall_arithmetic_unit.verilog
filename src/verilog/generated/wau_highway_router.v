@@ -88,6 +88,21 @@ module wau_highway_router #(
         end
     endfunction
 
+    // Turn legality (see _HIGHWAY_TURN_RULES in verilog_emit.py). Called
+    // with loop constants only, so it folds away at elaboration and costs
+    // no logic; what it removes is the structural combinational loop.
+    function turn_allowed;
+        input integer in_dir;
+        input integer out_dir;
+        begin
+            case (in_dir)
+                DIR_PREV: turn_allowed = (out_dir == DIR_LOCAL) || (out_dir == DIR_NEXT);
+                DIR_NEXT: turn_allowed = (out_dir == DIR_LOCAL) || (out_dir == DIR_PREV);
+                default: turn_allowed = 1'b1;
+            endcase
+        end
+    endfunction
+
     wire in_valid [0:PORT_COUNT-1];
     wire [CORE_ID_WIDTH-1:0] in_dst [0:PORT_COUNT-1];
     wire [PAYLOAD_WIDTH-1:0] in_payload [0:PORT_COUNT-1];
@@ -146,7 +161,8 @@ module wau_highway_router #(
         for (out_i = 0; out_i < PORT_COUNT; out_i = out_i + 1) begin
             selected_input = -1;
             for (in_i = 0; in_i < PORT_COUNT; in_i = in_i + 1) begin
-                if ((selected_input < 0) && in_valid[in_i] && (route_dir(in_dst[in_i]) == out_i)) begin
+                if ((selected_input < 0) && in_valid[in_i] && turn_allowed(in_i, out_i)
+                    && (route_dir(in_dst[in_i]) == out_i)) begin
                     selected_input = in_i;
                 end
             end

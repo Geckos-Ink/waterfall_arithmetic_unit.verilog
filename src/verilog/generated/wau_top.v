@@ -217,6 +217,26 @@ module wau_top #(
         .core_busy(core_busy)
     );
 
+    // Coordinator hub channels, one per highway line, for each plane. Declared
+    // ahead of the fabric binding that drives them (declare-before-use).
+    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_in_valid;
+    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_in_ready;
+    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] ctrl_hub_in_dst;
+    wire [HIGHWAY_LINE_COUNT*CTRL_PAYLOAD_WIDTH-1:0] ctrl_hub_in_payload;
+    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_out_valid;
+    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_out_ready;
+    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] ctrl_hub_out_dst;
+    wire [HIGHWAY_LINE_COUNT*CTRL_PAYLOAD_WIDTH-1:0] ctrl_hub_out_payload;
+
+    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_in_valid;
+    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_in_ready;
+    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] data_hub_in_dst;
+    wire [HIGHWAY_LINE_COUNT*DATA_PAYLOAD_WIDTH-1:0] data_hub_in_payload;
+    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_out_valid;
+    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_out_ready;
+    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] data_hub_out_dst;
+    wire [HIGHWAY_LINE_COUNT*DATA_PAYLOAD_WIDTH-1:0] data_hub_out_payload;
+
     // Per-line fabric binding. Every core uses its own local port for both
     // planes, and the coordinator sits on the hubs -- one per highway line --
     // rather than sharing core 0's port. Dispatch is steered to the hub that
@@ -453,25 +473,6 @@ module wau_top #(
     wire [31:0] ctrl_contract_grant_count;
     wire [31:0] ctrl_contract_hold_cycles;
     wire [31:0] ctrl_contract_defer_count;
-
-    // Coordinator hub channels, one per highway line, for each plane.
-    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_in_valid;
-    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_in_ready;
-    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] ctrl_hub_in_dst;
-    wire [HIGHWAY_LINE_COUNT*CTRL_PAYLOAD_WIDTH-1:0] ctrl_hub_in_payload;
-    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_out_valid;
-    wire [HIGHWAY_LINE_COUNT-1:0] ctrl_hub_out_ready;
-    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] ctrl_hub_out_dst;
-    wire [HIGHWAY_LINE_COUNT*CTRL_PAYLOAD_WIDTH-1:0] ctrl_hub_out_payload;
-
-    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_in_valid;
-    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_in_ready;
-    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] data_hub_in_dst;
-    wire [HIGHWAY_LINE_COUNT*DATA_PAYLOAD_WIDTH-1:0] data_hub_in_payload;
-    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_out_valid;
-    wire [HIGHWAY_LINE_COUNT-1:0] data_hub_out_ready;
-    wire [HIGHWAY_LINE_COUNT*CORE_ID_WIDTH-1:0] data_hub_out_dst;
-    wire [HIGHWAY_LINE_COUNT*DATA_PAYLOAD_WIDTH-1:0] data_hub_out_payload;
 
     assign data_contract_req = core_result_valid;
 

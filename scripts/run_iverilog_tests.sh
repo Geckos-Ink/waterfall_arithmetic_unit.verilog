@@ -125,8 +125,8 @@ done
 # only its own dedicated testbench (not the whole fabric suite, since these
 # configs' flows/values are purpose-built for that one assertion). Plain
 # parallel arrays (not `declare -A`) to stay bash-3.2-compatible.
-STATION_PROGRAM_CONFIGS=(wau_station_program_demo wau_station_program_demo_disabled wau_station_program_overflow_demo)
-STATION_PROGRAM_TESTBENCHES=(tb_wau_core_fast_path_overlap tb_wau_station_program_degenerate tb_wau_station_program_overflow)
+STATION_PROGRAM_CONFIGS=(wau_station_program_demo wau_station_program_demo_disabled wau_station_program_overflow_demo wau_station_program_crossfire_demo)
+STATION_PROGRAM_TESTBENCHES=(tb_wau_core_fast_path_overlap tb_wau_station_program_degenerate tb_wau_station_program_overflow tb_wau_station_program_crossfire)
 for i in "${!STATION_PROGRAM_CONFIGS[@]}"; do
   cfg_name="${STATION_PROGRAM_CONFIGS[$i]}"
   tb_name="${STATION_PROGRAM_TESTBENCHES[$i]}"

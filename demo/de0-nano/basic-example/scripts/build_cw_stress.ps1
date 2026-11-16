@@ -6,6 +6,14 @@
 #   .\scripts\build_cw_stress.ps1
 #   .\scripts\build_cw_stress.ps1 -GridX 4 -GridY 4
 #   .\scripts\build_cw_stress.ps1 -QuartusRoot C:\intelFPGA_lite\23.1std
+#   .\scripts\build_cw_stress.ps1 -GridX 2 -GridY 4 -ClockDivLog2 3 -Label div8
+#   .\scripts\build_cw_stress.ps1 -Topology matrix -StationProgram
+#
+# -ClockDivLog2 N runs the WAU/JTAG domain at CLOCK_50 / 2**N (default 4 =
+# 3.125 MHz); the SDC reads the same value, so TimeQuest checks the real clock.
+# -Topology overrides device.highway.topology (default: the config's, i.e.
+# `lines`); -StationProgram enables compiler.station_program (the fast path).
+# -Label suffixes every build artifact so variants do not overwrite each other.
 [CmdletBinding()]
 param(
     [int] $GridX = 4,
@@ -23,6 +31,15 @@ param(
     [string] $QuartusRoot = "C:\altera_standard\25.1std",
     [string] $ProgramFile = "",
     [string] $BaseConfig = "",
+    [ValidateRange(1, 8)]
+    [int] $ClockDivLog2 = 4,
+    [ValidateSet("", "lines", "chain", "matrix")]
+    [string] $Topology = "",
+    [switch] $StationProgram,
+    # Keep the base config's own flows/programs (e.g. the div/mod probe in
+    # host\config\wau_de0_nano_cw_div_probe_base.json) next to the CW flow.
+    [switch] $KeepBaseFlows,
+    [string] $Label = "",
     [switch] $SkipGen,
     [switch] $SkipQuartus
 )
@@ -46,6 +63,7 @@ $ProgramFile = (Resolve-Path $ProgramFile).Path
 $BaseConfig = (Resolve-Path $BaseConfig).Path
 
 $Stem = "cw_stress_${GridX}x${GridY}"
+if (-not [string]::IsNullOrWhiteSpace($Label)) { $Stem = "${Stem}_${Label}" }
 $GridBaseCfg = Join-Path $BuildDir "${Stem}_base.json"
 $MergedCfg = Join-Path $BuildDir "${Stem}_merged.json"
 $GenOutDir = Join-Path $BuildDir "${Stem}_generated"
@@ -59,6 +77,9 @@ Write-Host "Quartus    : $QuartusRoot"
 Write-Host "Program    : $ProgramFile"
 Write-Host "Base config: $BaseConfig"
 Write-Host "Grid       : ${GridX}x${GridY}"
+Write-Host "WAU clock  : CLOCK_50 / $([math]::Pow(2, $ClockDivLog2)) (ClockDivLog2=$ClockDivLog2)"
+Write-Host "Topology   : $(if ($Topology) { $Topology } else { '(config default)' })"
+Write-Host "Fast path  : $([bool]$StationProgram)"
 
 if (-not $SkipGen) {
     $env:PYTHONPATH = (Join-Path $RepoRoot "src\python")
@@ -74,8 +95,20 @@ if (-not $SkipGen) {
     $baseObj.device.grid.y = $GridY
     $baseObj.project = "wau_de0_nano_cw_stress"
     $baseObj.output_module_name = "wau_top"
-    $baseObj.flows = @()
-    $baseObj.programs = @()
+    if (-not $KeepBaseFlows) {
+        $baseObj.flows = @()
+        $baseObj.programs = @()
+    }
+    if ($Topology) {
+        if (-not $baseObj.device.PSObject.Properties['highway']) {
+            $baseObj.device | Add-Member -NotePropertyName highway -NotePropertyValue ([pscustomobject]@{})
+        }
+        $baseObj.device.highway | Add-Member -Force -NotePropertyName topology -NotePropertyValue $Topology
+    }
+    if ($StationProgram) {
+        $baseObj.compiler | Add-Member -Force -NotePropertyName station_program `
+            -NotePropertyValue ([pscustomobject]@{ enabled = $true })
+    }
     $baseObj | ConvertTo-Json -Depth 100 | Set-Content -Encoding ASCII $GridBaseCfg
 
     Write-Host "`n[3/5] compile-cw merge" -ForegroundColor Cyan
@@ -118,11 +151,14 @@ if (-not $SkipGen) {
         "wau_neighbor_forward.v",
         "wau_highway_router.v",
         "wau_highway_mesh.v",
+        "wau_highway_contract.v",
         "wau_core_station.v",
         "wau_core.v",
         "wau_coordinator.v",
         "wau_host_mmio.v",
-        "wau_top.v"
+        "wau_top.v",
+        # Generated timing exceptions (multi-cycle ALU ops), read by the QSF.
+        "wau_timing.sdc"
     )
     foreach ($f in $needed) {
         $src = Join-Path $GenOutDir $f
@@ -155,9 +191,19 @@ foreach ($target in $cleanupTargets) {
     }
 }
 
+# The flow below records exactly one WAU_BOARD_CLOCK_DIVIDE_LOG2 macro in the
+# QSF. Drop any value a previous build left behind first: VERILOG_MACRO is a
+# multi-value assignment, so stale values would otherwise accumulate and the
+# last one would silently override the divider this build asked for.
+$QsfPath = Join-Path $QuartusDir "wau_de0_nano_basic.qsf"
+(Get-Content -Path $QsfPath) |
+    Where-Object { $_ -notmatch 'VERILOG_MACRO "WAU_BOARD_CLOCK_DIVIDE_LOG2=' } |
+    Set-Content -Encoding ASCII -Path $QsfPath
+
 @"
 load_package flow
 project_open -force -revision wau_de0_nano_basic wau_de0_nano_basic
+set_global_assignment -name VERILOG_MACRO "WAU_BOARD_CLOCK_DIVIDE_LOG2=$ClockDivLog2"
 execute_flow -compile
 project_close
 "@ | Set-Content -Encoding ASCII $FlowTcl
@@ -172,6 +218,8 @@ try {
     # real process exit code instead.
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    # Read by wau_de0_nano_basic.sdc so WAU_CLK matches the RTL divider.
+    $env:WAU_BOARD_CLOCK_DIVIDE_LOG2 = "$ClockDivLog2"
     & $quartus_sh -t $FlowTcl
     $quartusExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEAP
@@ -187,6 +235,8 @@ $artifacts = @(
     "wau_de0_nano_basic.flow.rpt",
     "wau_de0_nano_basic.fit.summary",
     "wau_de0_nano_basic.sta.summary",
+    "wau_de0_nano_basic.sta.rpt",
+    "wau_de0_nano_basic.map.summary",
     "wau_de0_nano_basic.pin",
     "wau_de0_nano_basic.qsf",
     "wau_de0_nano_basic.done"

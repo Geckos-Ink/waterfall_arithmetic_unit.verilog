@@ -241,3 +241,29 @@ class FastPathTableDeterminismTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FastPathSelfHopTests(unittest.TestCase):
+    """A producer core must never be its own fast-path target: it stays in its
+    output state until the hop is accepted, so it can never be ready for it
+    (this hung the live DE0-Nano when CW lowering put consecutive stages on one
+    core)."""
+
+    def test_no_entry_ever_targets_its_producer(self) -> None:
+        from pathlib import Path
+
+        from waugen.config import load_config
+
+        project = compile_project(
+            load_config(Path("src/python/configs/wau_station_program_crossfire_demo.json"))
+        )
+        tables = build_fast_path_tables(project, table_bits=5)
+        for table in tables:
+            for hop in table.hops.values():
+                self.assertNotEqual(hop.next_dst_primary, table.core_index)
+                self.assertNotEqual(hop.next_dst_fallback, table.core_index)
+        # Flow 22 runs both stages on core 2: no entry at all, legacy path only.
+        self.assertNotIn((22, 0), tables[2].hops)
+        # The cross hops (core 0 -> 1, core 1 -> 0) are kept.
+        self.assertEqual(tables[0].hops[(20, 0)].next_dst_primary, 1)
+        self.assertEqual(tables[1].hops[(21, 0)].next_dst_primary, 0)

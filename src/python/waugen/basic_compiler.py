@@ -358,7 +358,7 @@ def _merge_flow_into_config(
     replace_existing: bool,
 ) -> dict[str, Any]:
     try:
-        payload = json.loads(base_config_path.read_text())
+        payload = json.loads(base_config_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise BasicCompilerError(f"Config file not found: {base_config_path}") from exc
     except json.JSONDecodeError as exc:
@@ -391,7 +391,7 @@ def _merge_flow_into_config(
     _ensure_operations_present(payload, needed_ops)
 
     out_config_path.parent.mkdir(parents=True, exist_ok=True)
-    out_config_path.write_text(json.dumps(payload, indent=2) + "\n")
+    out_config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     # Validate with the main pipeline parser to guarantee compatibility.
     load_config(out_config_path)

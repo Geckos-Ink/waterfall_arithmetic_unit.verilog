@@ -160,6 +160,9 @@ module wau_jtag_top (
     wire [31:0] obs_total_local_delivered_count;
     wire [31:0] obs_total_cache_hit_count;
     wire [31:0] obs_total_cache_lookup_count;
+    wire [31:0] obs_total_contract_grant_count;
+    wire [31:0] obs_total_contract_hold_cycles;
+    wire [31:0] obs_total_contract_defer_count;
 
     wau_host_mmio #(
         .DATA_WIDTH(DATA_WIDTH),
@@ -190,7 +193,10 @@ module wau_jtag_top (
         .obs_total_forward_count(obs_total_forward_count),
         .obs_total_local_delivered_count(obs_total_local_delivered_count),
         .obs_total_cache_hit_count(obs_total_cache_hit_count),
-        .obs_total_cache_lookup_count(obs_total_cache_lookup_count)
+        .obs_total_cache_lookup_count(obs_total_cache_lookup_count),
+        .obs_total_contract_grant_count(obs_total_contract_grant_count),
+        .obs_total_contract_hold_cycles(obs_total_contract_hold_cycles),
+        .obs_total_contract_defer_count(obs_total_contract_defer_count)
     );
 
     // Expose output_pending status (sticky inside wau_host_mmio): tap via the
@@ -223,7 +229,10 @@ module wau_jtag_top (
         .obs_total_forward_count(obs_total_forward_count),
         .obs_total_local_delivered_count(obs_total_local_delivered_count),
         .obs_total_cache_hit_count(obs_total_cache_hit_count),
-        .obs_total_cache_lookup_count(obs_total_cache_lookup_count)
+        .obs_total_cache_lookup_count(obs_total_cache_lookup_count),
+        .obs_total_contract_grant_count(obs_total_contract_grant_count),
+        .obs_total_contract_hold_cycles(obs_total_contract_hold_cycles),
+        .obs_total_contract_defer_count(obs_total_contract_defer_count)
     );
 
     // ------------------------------------------------------------------

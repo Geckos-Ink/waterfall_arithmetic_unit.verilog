@@ -1,5 +1,5 @@
 {
-  "best_sidecar": "benchmarks/example_pogram_benchmark_best.json",
+  "best_sidecar": "benchmarks\\example_pogram_benchmark_best.json",
   "format_version": 1,
   "runs": [
     {
@@ -208,6 +208,24 @@
       "run_profile": "reference",
       "run_utc": "2026-07-27T23:08:42Z",
       "total_ms": 2563
+    },
+    {
+      "benchmark_ranking_score": 108839953.0,
+      "benchmark_text": "benchmarks\\example_pogram_benchmark.txt",
+      "exec_latency_cycles_avg": 108.75,
+      "makespan_cycles": 86,
+      "run_profile": "reference",
+      "run_utc": "2026-11-16T23:24:10Z",
+      "total_ms": 3953
+    },
+    {
+      "benchmark_ranking_score": 68587809.0,
+      "benchmark_text": "benchmarks\\example_pogram_benchmark.txt",
+      "exec_latency_cycles_avg": 68.5,
+      "makespan_cycles": 84,
+      "run_profile": "reference",
+      "run_utc": "2026-11-16T23:24:28Z",
+      "total_ms": 3809
     }
   ]
 }

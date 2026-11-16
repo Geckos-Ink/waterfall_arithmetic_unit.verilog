@@ -37,6 +37,10 @@ class CWKernelSpec:
     preferred_lowering_profile: str | None
     preferred_program_priority: int | None
     preferred_program_load_balance: str | None
+    # Per-kernel control of the per-core fast-path table
+    # (`compiler.station_program`); None leaves the base config untouched.
+    preferred_station_program: bool | None = None
+    preferred_station_program_table_bits: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,7 +67,11 @@ _SUPPORTED_WAU_PRAGMA_KEYS = (
     "lowering_profile",
     "program_priority",
     "program_load_balance",
+    "station_program",
+    "station_program_table_bits",
 )
+_SUPPORTED_WAU_STATION_PROGRAM_VALUES = ("on", "off")
+_STATION_PROGRAM_TABLE_BITS_RANGE = (1, 8)
 _SUPPORTED_WAU_PLACEMENT_POLICIES = ("locality", "balance")
 _SUPPORTED_WAU_LOWERING_PROFILES = (
     "reference",
@@ -135,7 +143,35 @@ def validate_cw_pragmas(program: str) -> dict[str, int | str]:
     if program_load_balance is not None:
         values["program_load_balance"] = program_load_balance
 
+    station_program = _extract_wau_pragma_station_program(pragmas)
+    if station_program is not None:
+        values["station_program"] = "on" if station_program else "off"
+
+    table_bits = _extract_wau_pragma_table_bits(pragmas)
+    if table_bits is not None:
+        values["station_program_table_bits"] = table_bits
+
     return values
+
+
+def _extract_wau_pragma_station_program(pragmas: dict[str, tuple[str, int]]) -> bool | None:
+    raw = _extract_wau_pragma_choice(
+        pragmas,
+        "station_program",
+        supported=_SUPPORTED_WAU_STATION_PROGRAM_VALUES,
+    )
+    return None if raw is None else raw == "on"
+
+
+def _extract_wau_pragma_table_bits(pragmas: dict[str, tuple[str, int]]) -> int | None:
+    low, high = _STATION_PROGRAM_TABLE_BITS_RANGE
+    value = _extract_wau_pragma_int(pragmas, "station_program_table_bits", minimum=low)
+    if value is not None and value > high:
+        _, line_no = pragmas["station_program_table_bits"]
+        raise CWCompilerError(
+            f"@wau station_program_table_bits must be <= {high} (line {line_no})"
+        )
+    return value
 
 
 def _strip_comments(program: str) -> str:
@@ -305,6 +341,8 @@ def parse_cw_program(program: str) -> tuple[CWKernelSpec, CWWorkloadShape]:
         "program_load_balance",
         supported=_SUPPORTED_WAU_PROGRAM_LOAD_BALANCE,
     )
+    pragma_station_program = _extract_wau_pragma_station_program(pragmas)
+    pragma_station_program_table_bits = _extract_wau_pragma_table_bits(pragmas)
 
     required_symbols = (
         "load_input_block(",
@@ -355,6 +393,8 @@ def parse_cw_program(program: str) -> tuple[CWKernelSpec, CWWorkloadShape]:
         preferred_lowering_profile=pragma_lowering_profile,
         preferred_program_priority=pragma_program_priority,
         preferred_program_load_balance=pragma_program_load_balance,
+        preferred_station_program=pragma_station_program,
+        preferred_station_program_table_bits=pragma_station_program_table_bits,
     )
     shape = _extract_workload_shape(cleaned)
     return spec, shape
@@ -1062,6 +1102,53 @@ def _load_base_device_profile(payload: dict[str, Any]) -> _BaseDeviceProfile:
     )
 
 
+def _apply_station_program(
+    payload: dict[str, Any],
+    *,
+    cli_enabled: bool | None,
+    cli_table_bits: int | None,
+    spec: CWKernelSpec,
+) -> dict[str, Any]:
+    """Resolve `compiler.station_program` with the usual precedence (CLI >
+    `@wau` pragma > base config) and write it into ``payload``. Returns the
+    `cw_hints` entries describing the decision -- empty when neither the CLI
+    nor a pragma said anything, so kernels that never mention the fast path
+    keep byte-identical compiled configs."""
+    low, high = _STATION_PROGRAM_TABLE_BITS_RANGE
+    if cli_table_bits is not None and not (low <= cli_table_bits <= high):
+        raise CWCompilerError(
+            f"station_program_table_bits must be in [{low}, {high}], got {cli_table_bits}"
+        )
+
+    hints: dict[str, Any] = {}
+    updates: dict[str, Any] = {}
+    for key, cli_value, pragma_value in (
+        ("enabled", cli_enabled, spec.preferred_station_program),
+        ("table_bits", cli_table_bits, spec.preferred_station_program_table_bits),
+    ):
+        if cli_value is not None:
+            updates[key] = cli_value
+            source = "cli"
+        elif pragma_value is not None:
+            updates[key] = pragma_value
+            source = "pragma"
+        else:
+            continue
+        hint_key = "station_program" if key == "enabled" else "station_program_table_bits"
+        hints[f"{hint_key}_compiled"] = updates[key]
+        hints[f"{hint_key}_source"] = source
+
+    if updates:
+        compiler = payload.setdefault("compiler", {})
+        if not isinstance(compiler, dict):
+            raise CWCompilerError("Base config 'compiler' must be an object")
+        station = compiler.setdefault("station_program", {})
+        if not isinstance(station, dict):
+            raise CWCompilerError("Base config 'compiler.station_program' must be an object")
+        station.update(updates)
+    return hints
+
+
 def merge_cw_into_config(
     *,
     base_config_path: Path,
@@ -1084,9 +1171,11 @@ def merge_cw_into_config(
     program_replicas: int = 1,
     program_max_parallel_flows: int | None = None,
     program_load_balance: str | None = None,
+    station_program: bool | None = None,
+    station_program_table_bits: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
-        payload = json.loads(base_config_path.read_text())
+        payload = json.loads(base_config_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise CWCompilerError(f"Config file not found: {base_config_path}") from exc
     except json.JSONDecodeError as exc:
@@ -1185,7 +1274,15 @@ def merge_cw_into_config(
         program_max_parallel_flows=max(1, resolved_max_parallel),
         program_load_balance=resolved_program_load_balance,
     )
+    station_hints = _apply_station_program(
+        payload,
+        cli_enabled=station_program,
+        cli_table_bits=station_program_table_bits,
+        spec=spec,
+    )
+
     flow.setdefault("cw_hints", {})
+    flow["cw_hints"].update(station_hints)
     flow["cw_hints"].update(
         {
             "program_priority_preferred": spec.preferred_program_priority,
@@ -1196,7 +1293,7 @@ def merge_cw_into_config(
     )
 
     out_config_path.parent.mkdir(parents=True, exist_ok=True)
-    out_config_path.write_text(json.dumps(payload, indent=2) + "\n")
+    out_config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     # Validate through the canonical parser/compiler boundary.
     load_config(out_config_path)

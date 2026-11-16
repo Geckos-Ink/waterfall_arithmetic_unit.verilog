@@ -1342,4 +1342,4 @@ def run_program(source: str, *, main_args: list[Any] | None = None) -> tuple[Any
 
 
 def load_program(path: Path) -> Program:
-    return parse(Path(path).read_text())
+    return parse(Path(path).read_text(encoding="utf-8"))

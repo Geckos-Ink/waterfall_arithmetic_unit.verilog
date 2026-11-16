@@ -57,3 +57,24 @@ class CWReferenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DivModSemanticsTests(unittest.TestCase):
+    """`div`/`mod` must follow the emitted ALU (Verilog signed `/`/`%`):
+    truncation toward zero, remainder sign follows the dividend, x/0 == 0."""
+
+    def test_truncates_toward_zero(self) -> None:
+        from waugen.cw_reference import _apply_op
+
+        cases = {
+            (7, 2): (3, 1),
+            (-7, 2): (-3, -1),
+            (7, -2): (-3, 1),
+            (-7, -2): (3, -1),
+            (5, 0): (0, 0),
+            (-2147483648, -1): (-2147483648, 0),
+        }
+        for (a, b), (q, r) in cases.items():
+            with self.subTest(a=a, b=b):
+                self.assertEqual(_apply_op("div", a, b), q)
+                self.assertEqual(_apply_op("mod", a, b), r)

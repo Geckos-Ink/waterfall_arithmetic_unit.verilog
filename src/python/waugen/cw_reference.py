@@ -40,6 +40,11 @@ def _to_signed(value: int) -> int:
     return value
 
 
+def _trunc_div(a: int, b: int) -> int:
+    quotient = abs(a) // abs(b)
+    return quotient if (a < 0) == (b < 0) else -quotient
+
+
 def _apply_op(op_name: str, a: int, b: int) -> int:
     if op_name == "add":
         return _to_signed(a + b)
@@ -47,10 +52,14 @@ def _apply_op(op_name: str, a: int, b: int) -> int:
         return _to_signed(a - b)
     if op_name == "mul":
         return _to_signed(a * b)
+    # Verilog signed `/` and `%` truncate toward zero (C semantics) and the
+    # emitted ALU yields 0 for a zero divisor. Python's `//` floors toward
+    # negative infinity, so it disagreed with the hardware whenever exactly one
+    # operand was negative (-7 / 2 is -3 on the WAU, -4 under `//`).
     if op_name == "div":
-        return _to_signed(a // b) if b != 0 else 0
+        return _to_signed(_trunc_div(a, b)) if b != 0 else 0
     if op_name == "mod":
-        return _to_signed(a - (a // b) * b) if b != 0 else 0
+        return _to_signed(a - _trunc_div(a, b) * b) if b != 0 else 0
     if op_name == "min":
         return a if a < b else b
     if op_name == "max":

@@ -77,6 +77,16 @@ module tb_wau_operation_alu;
         apply_case(`WAU_OPCODE_MUL, -32'sd3, 32'sd4, -32'sd12);
         apply_case(`WAU_OPCODE_DIV, 32'sd9, 32'sd3, 32'sd3);
         apply_case(`WAU_OPCODE_DIV, 32'sd9, 32'sd0, 32'sd0);
+        // Signed division truncates toward zero. These failed while the
+        // zero-divisor arm was an unsigned replication, which turned the whole
+        // conditional -- and therefore the divide -- unsigned.
+        apply_case(`WAU_OPCODE_DIV, -32'sd7, 32'sd2, -32'sd3);
+        apply_case(`WAU_OPCODE_DIV, 32'sd7, -32'sd2, -32'sd3);
+        apply_case(`WAU_OPCODE_DIV, -32'sd259, -32'sd2, 32'sd129);
+`ifdef WAU_OPCODE_MOD
+        apply_case(`WAU_OPCODE_MOD, -32'sd129, 32'sd13, -32'sd12);
+        apply_case(`WAU_OPCODE_MOD, 32'sd7, -32'sd2, 32'sd1);
+`endif
         apply_case(`WAU_OPCODE_MAX, -32'sd2, 32'sd5, 32'sd5);
 
         $display("PASS: tb_wau_operation_alu");
