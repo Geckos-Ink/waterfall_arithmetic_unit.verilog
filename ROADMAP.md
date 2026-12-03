@@ -13,6 +13,16 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-12-03, streaming command ring)
+
+- The WGPU command buffer is now a ring fed while the GPU runs: one kick per frame instead of one per 512 words. Gray-coded word counters cross TCK <-> GPU clock; every CMD_DATA scan returns `{written, consumed}` for flow control; overrun is a sticky error. TCL server: IR caching and `SHX` (scan in + captured out).
+- Board (18,953 LE, timing met at 25 MHz): 13/13 frames bit-exact. carrot-man 31 kicks / 0.68 s -> 1 kick / 0.44 s per frame; showcase 0.22 -> 0.15 s. Record: `benchmarks/de0_nano_wgpu_ring_benchmark.txt`.
+- Finding: the link is now bandwidth-bound (~1.3 Mbit/s; writes are queued by the driver, captured reads cost ~2 ms round trips), and GPU work is entirely hidden behind it. Further host-time gains need less data per frame, not fewer commands.
+
+Next (not implemented):
+8. Resident static geometry: an SDRAM controller and a `CALL`-style command that replays a stored command range, so per-frame traffic is only matrices/lighting (carrot-man would drop from 462 kbit to ~3 kbit per frame).
+9. Compact vertex formats (8-bit normals, shared positions) to cut stream size until then.
+
 ## Progress Update (2026-12-03, later)
 
 WGPU geometry-core speed-up and the first imported-asset scenario, both on silicon.

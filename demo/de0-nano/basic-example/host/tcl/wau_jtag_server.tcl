@@ -16,6 +16,9 @@
 #                          an <nbits>-bit DR, returns "OK"
 #   SHR <ir> <nbits>    -> generic bulk scan: select <ir>, shift <nbits> zero
 #                          bits, returns "H <hex>" (captured DR, MSB-first)
+#   SHX <ir> <nbits> <hex> -> shift <hex> in and return the captured DR as
+#                          "H <hex>" (data scan + read-back in one round trip)
+#   Bulk commands leave <ir> selected and skip re-selecting an unchanged IR.
 #   PING                -> returns "PONG"
 #   QUIT                -> closes the connection
 #
@@ -166,20 +169,37 @@ proc do_reset {} {
 }
 
 # Generic bulk scans (used by streaming bridges such as wgpu_vjtag_bridge.v).
+# The bulk commands leave their virtual IR selected and skip re-selecting it
+# when the next bulk command uses the same IR: back-to-back data scans then
+# cost one DR shift each. Any MMIO command (which ends in BYPASS) clears the
+# cache in `handle`.
+set bulk_ir ""
+
+proc select_ir {ir} {
+    global instance_index bulk_ir
+    if {$bulk_ir ne $ir} {
+        device_virtual_ir_shift -instance_index $instance_index -ir_value $ir -no_captured_ir_value
+        set bulk_ir $ir
+    }
+}
+
 proc do_shift_write {ir nbits hex} {
-    global instance_index IR_BYPASS
-    device_virtual_ir_shift -instance_index $instance_index -ir_value $ir -no_captured_ir_value
-    device_virtual_dr_shift -instance_index $instance_index -length $nbits         -dr_value $hex -value_in_hex -no_captured_dr_value
-    device_virtual_ir_shift -instance_index $instance_index -ir_value $IR_BYPASS -no_captured_ir_value
+    global instance_index
+    select_ir $ir
+    device_virtual_dr_shift -instance_index $instance_index -length $nbits -dr_value $hex -value_in_hex -no_captured_dr_value
 }
 
 proc do_shift_read {ir nbits} {
-    global instance_index IR_BYPASS
-    device_virtual_ir_shift -instance_index $instance_index -ir_value $ir -no_captured_ir_value
+    global instance_index
+    select_ir $ir
     set zeros [string repeat 0 [expr {($nbits + 3) / 4}]]
-    set ret [device_virtual_dr_shift -instance_index $instance_index -length $nbits         -dr_value $zeros -value_in_hex]
-    device_virtual_ir_shift -instance_index $instance_index -ir_value $IR_BYPASS -no_captured_ir_value
-    return $ret
+    return [device_virtual_dr_shift -instance_index $instance_index -length $nbits -dr_value $zeros -value_in_hex]
+}
+
+proc do_shift_xchg {ir nbits hex} {
+    global instance_index
+    select_ir $ir
+    return [device_virtual_dr_shift -instance_index $instance_index -length $nbits -dr_value $hex -value_in_hex]
 }
 
 # ----- TCP server -----
@@ -205,6 +225,7 @@ proc handle {sock} {
     if {$line eq ""} return
     set parts [split $line]
     set cmd [string toupper [lindex $parts 0]]
+    if {[lsearch -exact {SHW SHR SHX PING} $cmd] < 0} { set ::bulk_ir "" }
 
     if {[catch {
         switch -- $cmd {
@@ -233,6 +254,10 @@ proc handle {sock} {
             }
             "SHR" {
                 set v [do_shift_read [lindex $parts 1] [lindex $parts 2]]
+                puts $sock "H $v"
+            }
+            "SHX" {
+                set v [do_shift_xchg [lindex $parts 1] [lindex $parts 2] [lindex $parts 3]]
                 puts $sock "H $v"
             }
             "PING" { puts $sock "PONG" }

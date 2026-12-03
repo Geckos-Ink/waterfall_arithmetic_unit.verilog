@@ -6,6 +6,9 @@
 // upload and framebuffer readback on an asynchronous "tck" clock, control over
 // MMIO), then dumps the framebuffer in readback order and the MMIO counters.
 //
+// The command buffer is a ring: words are written by index and published by
+// count; a kick consumes until END.
+//
 //   +cmd=<file>   kick list: "<nkicks>" then per kick "<nwords>" + hex words
 //   +fb=<file>    output: one hex byte per line, readback order
 //   +timeout=<n>  per-kick clock budget (default 2_000_000)
@@ -27,7 +30,9 @@ module tb_wgpu_render;
     wire [31:0] mmio_readdata;
     wire mmio_readdatavalid;
     reg cmd_wr_en = 1'b0;
-    reg [`WGPU_CMD_ADDR_BITS-1:0] cmd_wr_addr = 0;
+    reg [15:0] cmd_wr_index = 16'd0;
+    reg [15:0] cmd_wr_count = 16'd0;
+    wire [15:0] cmd_rd_count;
     reg [31:0] cmd_wr_data = 32'd0;
     reg [`WGPU_FB_PTR_BITS-1:0] rb_addr = 0;
     wire [7:0] rb_data;
@@ -38,7 +43,8 @@ module tb_wgpu_render;
         .mmio_read(mmio_read), .mmio_write(mmio_write), .mmio_address(mmio_address),
         .mmio_writedata(mmio_writedata), .mmio_readdata(mmio_readdata),
         .mmio_readdatavalid(mmio_readdatavalid),
-        .cmd_wr_clk(tck), .cmd_wr_en(cmd_wr_en), .cmd_wr_addr(cmd_wr_addr), .cmd_wr_data(cmd_wr_data),
+        .cmd_wr_clk(tck), .cmd_wr_en(cmd_wr_en), .cmd_wr_index(cmd_wr_index), .cmd_wr_data(cmd_wr_data),
+        .cmd_wr_count(cmd_wr_count), .cmd_rd_count(cmd_rd_count),
         .rb_clk(tck), .rb_addr(rb_addr), .rb_data(rb_data),
         .status_busy(status_busy), .status_done(status_done)
     );
@@ -88,11 +94,13 @@ module tb_wgpu_render;
             for (ww = 0; ww < nwords; ww = ww + 1) begin
                 rc = $fscanf(fd, "%h\n", word);
                 @(posedge tck); #1;
-                cmd_wr_en = 1'b1; cmd_wr_addr = ww; cmd_wr_data = word;
+                // the link writes word number cmd_wr_count, then publishes the
+                // new count (as the board bridge does, one TCK later)
+                cmd_wr_en = 1'b1; cmd_wr_index = cmd_wr_count; cmd_wr_data = word;
+                @(posedge tck); #1;
+                cmd_wr_en = 1'b0;
+                cmd_wr_count = cmd_wr_count + 16'd1;
             end
-            @(posedge tck); #1;
-            cmd_wr_en = 1'b0;
-            mmio_wr(8'h02, 32'd0);
             mmio_wr(8'h00, 32'd1);
             waited = 0;
             st = 32'd0;
@@ -104,8 +112,14 @@ module tb_wgpu_render;
                     $fatal(1);
                 end
             end
+            if (st[2]) begin $display("FAIL: command ring overflow"); $fatal(1); end
             mmio_rd(8'h08, v);
             $display("WGPU_KICK %0d words=%0d cycles=%0d", kk, nwords, v);
+            mmio_rd(8'h02, v);
+            if (v[15:0] !== cmd_wr_count) begin
+                $display("FAIL: consumed %0d of %0d command words", v[15:0], cmd_wr_count);
+                $fatal(1);
+            end
         end
         $fclose(fd);
 

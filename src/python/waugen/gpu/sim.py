@@ -52,12 +52,15 @@ def simulate(
     *,
     timeout_cycles: int = 4_000_000,
     through_jtag: bool = False,
+    plusargs: tuple[str, ...] = (),
 ) -> SimResult:
     """``through_jtag`` runs the board bridge + a vJTAG scan model instead."""
     work = Path(work_dir)
     rtl = work / "rtl"
     emit_gpu_verilog(config, image, rtl)
-    kicks = split_into_kicks(words, config.cmd_words)
+    # The side-band bench writes a kick then starts it, so kicks must fit the
+    # ring; the board bench streams a whole frame as one kick while it runs.
+    kicks = split_into_kicks(words, 16384 if through_jtag else config.cmd_words)
     lines = [str(len(kicks))]
     for kick in kicks:
         lines.append(str(len(kick)))
@@ -77,7 +80,7 @@ def simulate(
     if comp.returncode != 0:
         raise RuntimeError(f"iverilog failed:\n{comp.stdout}\n{comp.stderr}")
     proc = subprocess.run(
-        ["vvp", "-n", str(vvp), f"+cmd={cmd_file.as_posix()}", f"+fb={fb_file.as_posix()}", f"+timeout={timeout_cycles}"],
+        ["vvp", "-n", str(vvp), f"+cmd={cmd_file.as_posix()}", f"+fb={fb_file.as_posix()}", f"+timeout={timeout_cycles}", *plusargs],
         capture_output=True,
         text=True,
     )
@@ -85,6 +88,8 @@ def simulate(
         raise RuntimeError(f"RTL simulation failed:\n{proc.stdout}\n{proc.stderr}")
     counters = {m.group(1): int(m.group(2)) for m in re.finditer(r"WGPU_COUNTER (\w+)=(\d+)", proc.stdout)}
     cycles = [int(m.group(1)) for m in re.finditer(r"WGPU_KICK \d+ words=\d+ cycles=(\d+)", proc.stdout)]
+    status_scans = [int(m.group(1)) for m in re.finditer(r"WGPU_STREAM \d+ words=\d+ status_scans=(\d+)", proc.stdout)]
+    counters["status_scans"] = sum(status_scans)
     fb = bytes(int(line, 16) for line in fb_file.read_text(encoding="utf-8").split())
     model = GpuModel(config, image)
     model.execute(words)

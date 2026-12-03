@@ -1,0 +1,68 @@
+WGPU streaming command ring (one kick per frame) -- live DE0-Nano run, 2026-12-03
+================================================================================
+
+Board        : Terasic DE0-Nano, Cyclone IV E EP4CE22F17C6, USB-Blaster + virtual JTAG
+Toolchain    : Quartus Prime Lite 25.1std, Icarus Verilog (clang64)
+Config       : src/python/configs/wgpu_de0_nano.json (4 pipelined geometry cores, 32 lanes,
+               512-word command ring)
+GPU clock    : 25 MHz
+Host         : demo/de0-nano/gpu/host/run_wgpu.py --flow exchange (default)
+Oracle       : waugen.gpu.model.GpuModel -- framebuffer byte-exact + all event counters
+Previous run : benchmarks/de0_nano_wgpu_pipelined_benchmark.txt (one kick per 512 words)
+
+What changed
+------------
+* The 512-word command buffer is a ring. The bridge counts written words (TCK
+  domain), the command processor counts consumed words; both cross clock domains
+  as Gray codes. A kick runs until END and the command processor stalls while
+  the ring is empty, so the host kicks once and streams the frame while it runs.
+* Every CMD_DATA scan shifts out {written, consumed}, which is the host's flow
+  control; a CMD_STAT scan is only needed when space is uncertain. Overrunning
+  the ring sets a sticky STATUS bit 2 (never seen on the board).
+* The TCL server caches the selected virtual IR across bulk scans and gained SHX
+  (scan in + captured scan out in one round trip). Framebuffer readback is a
+  single 131,072-bit scan.
+
+Measured JTAG costs (same board, same server)
+---------------------------------------------
+MMIO write 0.42 ms, MMIO read 2.35 ms (needs a TDO round trip), 16-bit bulk write
+0.52 ms, 8,192-bit bulk write 6.0 ms, 8,192-bit bulk read 11.9 ms, 131,072-bit
+read 77 ms. Writes are queued by the driver; the first captured read flushes the
+queue, so the old per-kick status/cycle reads paid for every buffered upload.
+
+Synthesis
+---------
+Logic elements   18,953 / 22,320 (85 %)   (+227 vs the per-kick image: ring counters, Gray CDC)
+Registers        9,642
+M9K              64 / 66
+Setup slack      +14.812 ns @ 25 MHz (slow 85C), Fmax 39.7 MHz; hold +0.130 ns (fast 0C)
+
+Live frames -- 13/13 bit-exact
+------------------------------
+scene       words   data+status scans   stream+render   readback   frame (host)   before (per-kick)
+triangle      113        1 + 1             0.02 s         0.08 s       0.10 s          0.11 s
+cube          187        1 + 1             0.02 s         0.08 s       0.10 s          0.11 s
+torus       1,525        6 + 1             0.05 s         0.08 s       0.13 s          0.17 s
+showcase    2,421       10 + 1             0.07 s         0.08 s       0.15 s          0.22 s
+carrot-man 14,451       57 + 1             0.36 s         0.08 s       0.44 s          0.68 s
+carrot-man spin x8: 0.37-0.44 s per frame, 8/8 bit-exact
+(benchmarks/de0_nano_wgpu_ring_benchmark.json, de0_nano_wgpu_ring_carrot_man.json).
+
+Kicks per carrot-man frame: 31 -> 1. JTAG round trips per frame: ~200 -> ~60.
+
+Flow-control policy comparison (showcase x3 + carrot-man x3)
+------------------------------------------------------------
+exchange (snapshot in every data scan)  : 57 data + 1 status scans, 0.30-0.36 s
+poll (write-only data + 32-bit status)  : 57 data + 29 status scans, 0.35-0.36 s
+Same throughput: the link is bandwidth-bound at ~1.3-1.5 Mbit/s. exchange is the
+default (fewer round trips).
+
+Observations
+------------
+* GPU work is now completely hidden behind the transfer: carrot-man spends
+  ~8.4 M of its ~8.5 M frame clocks with the command processor waiting for the
+  next JTAG word.
+* The remaining frame time is the raw size of the command stream (462 kbit for
+  carrot-man, mostly re-sent static geometry). The next step is keeping static
+  geometry resident on the board (the 32 MB SDRAM) and sending only per-frame
+  state; see ROADMAP.md.

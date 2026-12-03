@@ -5,17 +5,21 @@
 // to wau_vjtag_bridge.v, so the same TCL server commands work) plus two bulk
 // streaming channels that run entirely in the TCK domain:
 //
-//   IR=0x5  CMD_ADDR  16-bit DR; UDR sets the command-upload pointer
-//   IR=0x6  CMD_DATA  N*32-bit DR; every 32 shifted bits are written to the
-//                     command buffer at the pointer, which then increments
+//   IR=0x5  CMD_STAT  32-bit DR, read only: {words written, words consumed}
+//   IR=0x6  CMD_DATA  N*32-bit DR; every 32 shifted bits become the next word
+//                     of the GPU's command ring. The first 32 bits shifted out
+//                     are the same {written, consumed} snapshot, so every data
+//                     scan doubles as the host's flow-control read.
 //   IR=0x7  FB_ADDR   16-bit DR; UDR sets the framebuffer-readback pointer
 //   IR=0x8  FB_DATA   N*8-bit DR; shifts out framebuffer bytes in readback
 //                     order (block_addr * lanes + lane), pointer increments
 //
 // A whole 128x128 frame is one or a few DR scans instead of 16384 MMIO round
 // trips. The command RAM write port and the colour RAM read port are clocked
-// by TCK, so no data crosses clock domains here; the host only streams while
-// the GPU is idle. Readback prefetch: during SDR the RAM address runs one byte
+// by TCK. The word counter is free-running (never reset): the GPU syncs its
+// read position to it after reset, and both counters cross clock domains as
+// Gray codes inside wgpu_top. The host may stream commands while the GPU runs
+// (it consumes them as they arrive); readback only while idle. Readback prefetch: during SDR the RAM address runs one byte
 // ahead of the pointer, so the next byte is ready on the 8th shift edge.
 
 `timescale 1ns/1ps
@@ -40,8 +44,10 @@ module wgpu_vjtag_bridge #(
     // TCK-domain side-band ports
     output wire                   tck_out,
     output reg                    cmd_wr_en,
-    output reg  [CMD_AW-1:0]      cmd_wr_addr,
+    output reg  [15:0]            cmd_wr_index,
     output reg  [31:0]            cmd_wr_data,
+    output wire [15:0]            cmd_wr_count,
+    input  wire [15:0]            cmd_rd_count,
     output wire [FB_PW-1:0]       fb_rd_addr,
     input  wire [7:0]             fb_rd_data
 );
@@ -50,7 +56,7 @@ module wgpu_vjtag_bridge #(
     localparam [3:0] IR_READ_ADDR = 4'h2;
     localparam [3:0] IR_READ_DATA = 4'h3;
     localparam [3:0] IR_OBS       = 4'h4;
-    localparam [3:0] IR_CMD_ADDR  = 4'h5;
+    localparam [3:0] IR_CMD_STAT  = 4'h5;
     localparam [3:0] IR_CMD_DATA  = 4'h6;
     localparam [3:0] IR_FB_ADDR   = 4'h7;
     localparam [3:0] IR_FB_DATA   = 4'h8;
@@ -96,11 +102,12 @@ module wgpu_vjtag_bridge #(
     reg [DATA_WIDTH-1:0] obs_cross2;
 
     // Streaming channels
-    reg [15:0]      dr_cmd_addr;
     reg [15:0]      dr_fb_addr;
+    reg [31:0]      dr_cmd_stat;
     reg [31:0]      cmd_sr;
     reg [4:0]       cmd_bit;
-    reg [CMD_AW-1:0] cmd_ptr;
+    reg [15:0]      wcount = 16'd0;
+    assign cmd_wr_count = wcount;
     reg [7:0]       fb_sr;
     reg [2:0]       fb_bit;
     reg [FB_PW-1:0] fb_ptr;
@@ -121,7 +128,11 @@ module wgpu_vjtag_bridge #(
             case (ir_in)
                 IR_READ_DATA: dr_readdata <= readdata_cross2;
                 IR_OBS:       dr_obs      <= obs_cross2;
-                IR_CMD_DATA:  cmd_bit     <= 5'd0;
+                IR_CMD_STAT:  dr_cmd_stat <= {wcount, cmd_rd_count};
+                IR_CMD_DATA: begin
+                    cmd_bit <= 5'd0;
+                    cmd_sr  <= {wcount, cmd_rd_count};
+                end
                 IR_FB_DATA: begin
                     fb_sr  <= fb_rd_data;
                     fb_bit <= 3'd0;
@@ -134,16 +145,16 @@ module wgpu_vjtag_bridge #(
                 IR_READ_ADDR: dr_readaddr <= {tdi, dr_readaddr[ADDR_WIDTH-1:1]};
                 IR_READ_DATA: dr_readdata <= {tdi, dr_readdata[DATA_WIDTH-1:1]};
                 IR_OBS:       dr_obs      <= {tdi, dr_obs[DATA_WIDTH-1:1]};
-                IR_CMD_ADDR:  dr_cmd_addr <= {tdi, dr_cmd_addr[15:1]};
+                IR_CMD_STAT:  dr_cmd_stat <= {tdi, dr_cmd_stat[31:1]};
                 IR_FB_ADDR:   dr_fb_addr  <= {tdi, dr_fb_addr[15:1]};
                 IR_CMD_DATA: begin
                     cmd_sr  <= {tdi, cmd_sr[31:1]};
                     cmd_bit <= cmd_bit + 5'd1;
                     if (cmd_bit == 5'd31) begin
-                        cmd_wr_en   <= 1'b1;
-                        cmd_wr_addr <= cmd_ptr;
-                        cmd_wr_data <= {tdi, cmd_sr[31:1]};
-                        cmd_ptr     <= cmd_ptr + 1'b1;
+                        cmd_wr_en    <= 1'b1;
+                        cmd_wr_index <= wcount;
+                        cmd_wr_data  <= {tdi, cmd_sr[31:1]};
+                        wcount       <= wcount + 16'd1;
                     end
                 end
                 IR_FB_DATA: begin
@@ -159,7 +170,6 @@ module wgpu_vjtag_bridge #(
             endcase
         end else if (v_udr) begin
             case (ir_in)
-                IR_CMD_ADDR: cmd_ptr <= dr_cmd_addr[CMD_AW-1:0];
                 IR_FB_ADDR:  fb_ptr  <= dr_fb_addr[FB_PW-1:0];
                 default: ;
             endcase
@@ -172,7 +182,7 @@ module wgpu_vjtag_bridge #(
             IR_READ_ADDR: tdo = dr_readaddr[0];
             IR_READ_DATA: tdo = dr_readdata[0];
             IR_OBS:       tdo = dr_obs[0];
-            IR_CMD_ADDR:  tdo = dr_cmd_addr[0];
+            IR_CMD_STAT:  tdo = dr_cmd_stat[0];
             IR_CMD_DATA:  tdo = cmd_sr[0];
             IR_FB_ADDR:   tdo = dr_fb_addr[0];
             IR_FB_DATA:   tdo = fb_sr[0];

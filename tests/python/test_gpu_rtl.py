@@ -1,6 +1,7 @@
 """Generated WGPU RTL vs the bit-exact model, in Icarus Verilog."""
 
 import sys
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,9 +39,23 @@ class GpuRtlParityTests(unittest.TestCase):
         self._check("1core", "cube")
 
     def test_triangle_through_board_bridge(self) -> None:
-        # Bridge + vJTAG scan model: upload, kick, status and readback all go
-        # over the same virtual-JTAG protocol the DE0-Nano host uses.
+        # Bridge + vJTAG scan model: kick, streamed commands, status and
+        # readback all go over the same virtual-JTAG protocol the host uses.
         self._check("4core", "triangle", through_jtag=True)
+
+    def test_command_ring_backpressure(self) -> None:
+        # A 64-word ring, a link 50x faster than the GPU and full-ring chunks:
+        # the host must wait on the consumed count, and nothing may overflow.
+        cfg = replace(load_gpu_config(CONFIGS["4core"]), cmd_words=64)
+        image = build_program_image(cfg)
+        words = build_scene_commands(cfg, image, demo_scene("cube"))
+        self.assertGreater(len(words), 2 * cfg.cmd_words)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = simulate(
+                cfg, image, words, tmp, through_jtag=True, plusargs=("+tck_half=1", f"+scan_words={cfg.cmd_words}")
+            )
+        self.assertEqual(result.mismatches, 0)
+        self.assertGreater(result.counters["status_scans"], 0, "flow control never engaged")
 
 
 if __name__ == "__main__":

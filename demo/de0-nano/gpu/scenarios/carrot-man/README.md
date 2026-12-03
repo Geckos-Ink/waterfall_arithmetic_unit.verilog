@@ -63,7 +63,10 @@ These are the last-recorded results; rerunning the board flow may change them.
 - About 221,800 GPU cycles per frame, or 8.9 ms of GPU work. Each frame is
   1,012 rasterized and 1,076 back-face-culled triangles, about 8,400 pixels
   written.
-- Host round trip is about 0.68 s per frame, dominated by the 31 JTAG kicks.
+- Host round trip was about 0.68 s per frame with 31 JTAG kicks. With the
+  streaming command ring it is 1 kick and about 0.44 s per frame (0.36 s
+  streaming the 14,451 command words, 0.08 s readback), 8/8 frames bit-exact
+  ([`de0_nano_wgpu_ring_benchmark.txt`](../../../../../benchmarks/de0_nano_wgpu_ring_benchmark.txt)).
 
 Records: [`benchmarks/de0_nano_wgpu_carrot_man_spin.json`](../../../../../benchmarks/de0_nano_wgpu_carrot_man_spin.json),
 [`benchmarks/de0_nano_wgpu_pipelined_benchmark.txt`](../../../../../benchmarks/de0_nano_wgpu_pipelined_benchmark.txt).

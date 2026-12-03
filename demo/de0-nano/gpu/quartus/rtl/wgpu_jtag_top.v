@@ -69,7 +69,7 @@ module wgpu_jtag_top (
     wire [31:0] mmio_writedata, mmio_readdata;
     wire tck;
     wire cmd_wr_en;
-    wire [`WGPU_CMD_ADDR_BITS-1:0] cmd_wr_addr;
+    wire [15:0] cmd_wr_index, cmd_wr_count, cmd_rd_count;
     wire [31:0] cmd_wr_data;
     wire [`WGPU_FB_PTR_BITS-1:0] fb_rd_addr;
     wire [7:0] fb_rd_data;
@@ -96,8 +96,10 @@ module wgpu_jtag_top (
         .jtag_busy(jtag_busy),
         .tck_out(tck),
         .cmd_wr_en(cmd_wr_en),
-        .cmd_wr_addr(cmd_wr_addr),
+        .cmd_wr_index(cmd_wr_index),
         .cmd_wr_data(cmd_wr_data),
+        .cmd_wr_count(cmd_wr_count),
+        .cmd_rd_count(cmd_rd_count),
         .fb_rd_addr(fb_rd_addr),
         .fb_rd_data(fb_rd_data)
     );
@@ -113,8 +115,10 @@ module wgpu_jtag_top (
         .mmio_readdatavalid(mmio_readdatavalid),
         .cmd_wr_clk(tck),
         .cmd_wr_en(cmd_wr_en),
-        .cmd_wr_addr(cmd_wr_addr),
+        .cmd_wr_index(cmd_wr_index),
         .cmd_wr_data(cmd_wr_data),
+        .cmd_wr_count(cmd_wr_count),
+        .cmd_rd_count(cmd_rd_count),
         .rb_clk(tck),
         .rb_addr(fb_rd_addr),
         .rb_data(fb_rd_data),

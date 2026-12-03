@@ -3,9 +3,11 @@
 
 """Render scenes on the live DE0-Nano WGPU and capture framebuffer screenshots.
 
-Flow per frame: build the command stream on the host -> stream it into the
-GPU's command buffer over vJTAG (bulk DR scans) -> kick over MMIO -> wait for
-done (a watchdog expiry is a hard fault) -> stream the framebuffer back ->
+Flow per frame: build the command stream on the host -> kick once over MMIO
+-> stream the whole frame into the GPU's command ring over vJTAG while it runs
+(each data scan also returns the ring's {written, consumed} counts, which is
+the flow control) -> wait for done (a watchdog expiry is a hard fault; a ring
+overflow is a hard fault) -> stream the framebuffer back ->
 de-interleave to PNG -> compare byte-for-byte with the bit-exact reference
 model (``waugen.gpu.model``).
 
@@ -28,11 +30,12 @@ sys.path.insert(0, str(REPO / "demo" / "de0-nano" / "basic-example" / "host"))
 from waugen.gpu import build_program_image, load_gpu_config  # noqa: E402
 from waugen.gpu.image import diff_image, write_png, write_rgb332_png  # noqa: E402
 from waugen.gpu.model import GpuModel, deinterleave  # noqa: E402
-from waugen.gpu.scene import DEMO_SCENES, build_scene_commands, resolve_scene, split_into_kicks  # noqa: E402
+from waugen.gpu.scene import DEMO_SCENES, build_scene_commands, resolve_scene  # noqa: E402
 from waujtag.client import TCLClient  # noqa: E402
 
-IR_CMD_ADDR, IR_CMD_DATA, IR_FB_ADDR, IR_FB_DATA = 5, 6, 7, 8
-REG_CTRL, REG_STATUS, REG_START, REG_ID, REG_LANES, REG_SIZE, REG_FEATURE = 0, 1, 2, 3, 4, 5, 6
+IR_CMD_STAT, IR_CMD_DATA, IR_FB_ADDR, IR_FB_DATA = 5, 6, 7, 8
+REG_CTRL, REG_STATUS, REG_RDCOUNT, REG_ID, REG_LANES, REG_SIZE, REG_FEATURE = 0, 1, 2, 3, 4, 5, 6
+REG_STARVED = 0x15
 COUNTER_REGS = {
     "cycles": 0x08,
     "gp_busy_cycles": 0x09,
@@ -53,10 +56,11 @@ class BoardError(RuntimeError):
 
 
 class WgpuBoard:
-    def __init__(self, client: TCLClient, words_per_scan: int, bytes_per_scan: int) -> None:
+    def __init__(self, client: TCLClient, words_per_scan: int, bytes_per_scan: int, flow: str = "exchange") -> None:
         self.c = client
         self.words_per_scan = words_per_scan
         self.bytes_per_scan = bytes_per_scan
+        self.flow = flow
 
     def check_identity(self, cfg) -> dict:
         ident = self.c.read32(REG_ID)
@@ -70,25 +74,52 @@ class WgpuBoard:
             raise BoardError(f"board image {got} does not match config {want}")
         return {**got, "features": self.c.read32(REG_FEATURE)}
 
-    def upload(self, words: list[int]) -> None:
-        self.c.shift_write(IR_CMD_ADDR, 16, 0)
-        for start in range(0, len(words), self.words_per_scan):
-            chunk = words[start : start + self.words_per_scan]
+    def ring_status(self) -> tuple[int, int]:
+        value = self.c.shift_read(IR_CMD_STAT, 32)
+        return value >> 16, value & 0xFFFF
+
+    def stream_frame(self, words: list[int], ring_words: int, watchdog_s: float) -> dict:
+        """Kick once, stream ``words`` (one frame, ending in END), wait for done."""
+        self.c.write32(REG_CTRL, 1)
+        written, consumed = self.ring_status()
+        chunk_words = min(self.words_per_scan, ring_words // 2)
+        status_scans = 1
+        deadline = time.monotonic() + watchdog_s
+        for start in range(0, len(words), chunk_words):
+            chunk = words[start : start + chunk_words]
+            while ((written + len(chunk) - consumed) & 0xFFFF) > ring_words:
+                _, consumed = self.ring_status()
+                status_scans += 1
+                if time.monotonic() > deadline:
+                    raise BoardError(f"watchdog: command ring not draining after {watchdog_s}s")
             value = 0
             for i, w in enumerate(chunk):
                 value |= (w & 0xFFFFFFFF) << (32 * i)
-            self.c.shift_write(IR_CMD_DATA, 32 * len(chunk), value)
-
-    def kick_and_wait(self, watchdog_s: float) -> int:
-        self.c.write32(REG_START, 0)
-        self.c.write32(REG_CTRL, 1)
-        deadline = time.monotonic() + watchdog_s
+            if self.flow == "exchange":
+                # every data scan returns the {written, consumed} snapshot
+                captured = self.c.shift_exchange(IR_CMD_DATA, 32 * len(chunk), value)
+                if (captured >> 16) & 0xFFFF != written:
+                    raise BoardError(f"bridge word count {(captured >> 16) & 0xFFFF} != host count {written}")
+                consumed = captured & 0xFFFF
+            else:
+                # write-only data scan (no TDO read-back); the consumed count is
+                # refreshed by a 32-bit status scan only when space is uncertain
+                self.c.shift_write(IR_CMD_DATA, 32 * len(chunk), value)
+            written = (written + len(chunk)) & 0xFFFF
         while True:
             status = self.c.read32(REG_STATUS)
+            if status & 4:
+                raise BoardError("command ring overflow (STATUS bit 2)")
             if status & 2 and not status & 1:
-                return self.c.read32(COUNTER_REGS["cycles"])
+                break
             if time.monotonic() > deadline:
                 raise BoardError(f"watchdog: GPU still busy after {watchdog_s}s (STATUS=0x{status:X})")
+        return {
+            "status_scans": status_scans,
+            "data_scans": -(-len(words) // chunk_words),
+            "cycles": self.c.read32(COUNTER_REGS["cycles"]),
+            "starved_cycles": self.c.read32(REG_STARVED),
+        }
 
     def counters(self) -> dict[str, int]:
         return {name: self.c.read32(addr) for name, addr in COUNTER_REGS.items()}
@@ -119,8 +150,15 @@ def main() -> int:
     ap.add_argument("--report", type=Path, help="JSON report path")
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=2540)
-    ap.add_argument("--words-per-scan", type=int, default=256)
-    ap.add_argument("--bytes-per-scan", type=int, default=1024)
+    ap.add_argument("--words-per-scan", type=int, default=256, help="command words per data scan (<= ring/2)")
+    ap.add_argument("--bytes-per-scan", type=int, default=16384, help="framebuffer bytes per readback scan")
+    ap.add_argument(
+        "--flow",
+        choices=("poll", "exchange"),
+        default="exchange",
+        help="ring flow control: write-only data scans + status reads when needed (poll), "
+        "or a captured snapshot on every data scan (exchange)",
+    )
     ap.add_argument("--watchdog", type=float, default=10.0, help="seconds per kick before declaring a fault")
     ap.add_argument("--upscale", type=int, default=4)
     ap.add_argument("--gif", action="store_true", help="also assemble board frames into <scene>.gif (needs Pillow)")
@@ -133,24 +171,18 @@ def main() -> int:
     results = []
     failures = 0
     with TCLClient(args.host, args.port, timeout=60.0) as client:
-        board = WgpuBoard(client, args.words_per_scan, args.bytes_per_scan)
+        board = WgpuBoard(client, args.words_per_scan, args.bytes_per_scan, args.flow)
         ident = board.check_identity(cfg)
         print(f"WGPU board: {ident}")
         for name, make_scene in scenes:
             for frame in range(args.frames):
                 words = build_scene_commands(cfg, image, make_scene(frame, args.frames))
-                kicks = split_into_kicks(words, cfg.cmd_words)
                 model = GpuModel(cfg, image)
                 model.execute(words)
                 board.clear_counters()
                 t0 = time.perf_counter()
-                upload_s = 0.0
-                kick_cycles = []
-                for kick in kicks:
-                    tu = time.perf_counter()
-                    board.upload(kick)
-                    upload_s += time.perf_counter() - tu
-                    kick_cycles.append(board.kick_and_wait(args.watchdog))
+                stream = board.stream_frame(words, cfg.cmd_words, args.watchdog)
+                render_s = time.perf_counter() - t0
                 tr = time.perf_counter()
                 fb = board.readback(cfg.width * cfg.height)
                 readback_s = time.perf_counter() - tr
@@ -171,21 +203,26 @@ def main() -> int:
                     "scene": name,
                     "frame": frame,
                     "words": len(words),
-                    "kicks": len(kicks),
-                    "kick_cycles": kick_cycles,
-                    "gpu_cycles": sum(kick_cycles),
+                    "kicks": 1,
+                    "data_scans": stream["data_scans"],
+                    "status_scans": stream["status_scans"],
+                    "frame_cycles": stream["cycles"],
+                    "starved_cycles": stream["starved_cycles"],
+                    "gpu_cycles": stream["cycles"] - stream["starved_cycles"],
                     "mismatched_bytes": mismatches,
                     "counters_match_model": counters_ok,
                     "counters": counters,
-                    "upload_s": round(upload_s, 3),
+                    "render_s": round(render_s, 3),
                     "readback_s": round(readback_s, 3),
                     "total_s": round(total_s, 3),
                     "pass": ok,
                 }
                 results.append(row)
                 print(
-                    f"{'PASS' if ok else 'FAIL'} {stem}: {len(kicks)} kick(s), {sum(kick_cycles)} GPU cycles, "
-                    f"mismatched={mismatches}, counters_match={counters_ok}, upload={upload_s:.2f}s, "
+                    f"{'PASS' if ok else 'FAIL'} {stem}: 1 kick, {stream['data_scans']} data + "
+                    f"{stream['status_scans']} status scans, GPU {row['gpu_cycles']} cycles "
+                    f"(+{stream['starved_cycles']} waiting for JTAG), "
+                    f"mismatched={mismatches}, counters_match={counters_ok}, stream+render={render_s:.2f}s, "
                     f"readback={readback_s:.2f}s, tris={counters['tris_raster']}/{counters['tris_in']}, "
                     f"pixels={counters['pix_written']}"
                 )
@@ -201,7 +238,8 @@ def main() -> int:
                 frames[0].save(gif, save_all=True, append_images=frames[1:], duration=120, loop=0)
                 print(f"wrote {gif}")
     report = {
-        "schema": "wgpu_board_run_v1",
+        "schema": "wgpu_board_run_v2",
+        "flow_control": args.flow,
         "board": ident,
         "config": args.config.as_posix() if not args.config.is_absolute() else args.config.relative_to(REPO).as_posix(),
         "results": results,

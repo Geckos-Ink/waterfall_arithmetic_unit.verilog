@@ -24,6 +24,7 @@ class TCLClient:
         > RST                     < OK
         > SHW <ir> <nbits> <hex>  < OK         (bulk DR scan in)
         > SHR <ir> <nbits>        < H <hex>    (bulk DR scan out)
+        > SHX <ir> <nbits> <hex>  < H <hex>    (bulk scan in + captured out)
         > PING                    < PONG
         > QUIT                    < BYE
 
@@ -130,6 +131,15 @@ class TCLClient:
         hexval = f"{value & ((1 << nbits) - 1):0{digits}X}"
         if self.command(f"SHW {ir} {nbits} {hexval}") != "OK":
             raise TCLClientError("SHW did not return OK")
+
+    def shift_exchange(self, ir: int, nbits: int, value: int) -> int:
+        """Bulk-scan ``value`` in and return the captured DR (one round trip)."""
+        digits = (nbits + 3) // 4
+        hexval = f"{value & ((1 << nbits) - 1):0{digits}X}"
+        resp = self.command(f"SHX {ir} {nbits} {hexval}")
+        if not resp.startswith("H "):
+            raise TCLClientError(f"SHX returned {resp!r}")
+        return int(resp[2:].strip(), 16)
 
     def shift_read(self, ir: int, nbits: int) -> int:
         """Bulk-scan ``nbits`` out of virtual IR ``ir``'s DR (first bit = LSB)."""

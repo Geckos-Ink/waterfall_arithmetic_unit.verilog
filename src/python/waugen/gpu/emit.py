@@ -524,11 +524,17 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    input  wire            rst_n,")
     a("    input  wire            cmd_wr_clk,")
     a("    input  wire            cmd_wr_en,")
-    a(f"    input  wire [{caw - 1}:0] cmd_wr_addr,")
+    a("    input  wire [15:0]     cmd_wr_index,")
     a("    input  wire [31:0]     cmd_wr_data,")
+    a("    input  wire [15:0]     cmd_wr_count,")
+    a("    output wire [15:0]     cmd_rd_count,")
     a("    input  wire            kick,")
-    a(f"    input  wire [{caw - 1}:0] start_addr,")
+    a("    input  wire            clear_overflow,")
     a("    output wire            busy,")
+    a("    output wire            starved,")
+    a("    output reg             overflow,")
+    a("    output wire [15:0]     rd_count,")
+    a("    output wire [15:0]     wr_count,")
     a(f"    output reg  [{n - 1}:0] gp_start,")
     a("    output reg  [8:0]      gp_entry,")
     a(f"    input  wire [{n - 1}:0] gp_busy,")
@@ -564,18 +570,48 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    localparam [7:0] C_END = 8'h00, C_CLEAR = 8'h01, C_SETREG = 8'h02, C_VERTS = 8'h03,")
     a("                     C_TRIS = 8'h04, C_SET_VS = 8'h05, C_SET_SETUP = 8'h06, C_STATE = 8'h07;")
     a("")
-    a("    // ---- command buffer (dual clock) ----")
+    a("    // ---- command ring (dual clock) ----")
+    a("    // The host link writes word number cmd_wr_index at cmd_wr_index mod size and")
+    a("    // publishes how many words it has written (cmd_wr_count). Both counters are")
+    a("    // free-running 16-bit and cross clock domains as Gray codes (they only ever")
+    a("    // step by one), so the command processor can consume words while the host is")
+    a("    // still streaming them: one kick per frame, stalling only when starved.")
     a("    reg [31:0] cmd_mem [0:(1 << CAW) - 1];")
     a("    reg [31:0] cmd_q;")
-    a("    reg [CAW-1:0] pc;")
+    a("    reg [15:0] rd;")
+    a("    wire [CAW-1:0] pc = rd[CAW-1:0];")
     a("    integer ci;")
     a("    initial begin")
     a("        for (ci = 0; ci < (1 << CAW); ci = ci + 1) cmd_mem[ci] = 32'd0;")
     a("    end")
     a("    always @(posedge cmd_wr_clk) begin")
-    a("        if (cmd_wr_en) cmd_mem[cmd_wr_addr] <= cmd_wr_data;")
+    a("        if (cmd_wr_en) cmd_mem[cmd_wr_index[CAW-1:0]] <= cmd_wr_data;")
     a("    end")
     a("    always @(posedge clk) cmd_q <= cmd_mem[pc];")
+    a("    function [15:0] gray2bin(input [15:0] g);")
+    a("        integer gb;")
+    a("        begin")
+    a("            gray2bin[15] = g[15];")
+    a("            for (gb = 14; gb >= 0; gb = gb - 1) gray2bin[gb] = gray2bin[gb + 1] ^ g[gb];")
+    a("        end")
+    a("    endfunction")
+    a("    reg [15:0] wgray_tck = 16'd0;")
+    a("    reg [15:0] wgray_s1, wgray_s2;")
+    a("    reg [15:0] rgray;")
+    a("    reg [15:0] rgray_t1 = 16'd0;")
+    a("    reg [15:0] rgray_t2 = 16'd0;")
+    a("    always @(posedge cmd_wr_clk) begin")
+    a("        wgray_tck <= cmd_wr_count ^ (cmd_wr_count >> 1);")
+    a("        rgray_t1 <= rgray;")
+    a("        rgray_t2 <= rgray_t1;")
+    a("    end")
+    a("    assign cmd_rd_count = gray2bin(rgray_t2);")
+    a("    wire [15:0] wsync = gray2bin(wgray_s2);")
+    a("    wire avail = (wsync != rd);")
+    a("    assign rd_count = rd;")
+    a("    assign wr_count = wsync;")
+    a("    reg synced;")
+    a("    reg [1:0] sync_cnt;")
     a("")
     a("    // ---- per-core dispatch state ----")
     a(f"    reg [{n - 1}:0] mode_vs;")
@@ -676,12 +712,15 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    wire [7:0] t1_sum = tbase + cmd_q[15:8];")
     a("    wire [7:0] t2_sum = tbase + cmd_q[23:16];")
     a("    wire barrier_full = all_retired & ~ras_busy & ~ras_start;")
-    a("    assign busy = (st != F_IDLE);")
+    a("    assign busy = (st != F_IDLE) | ~synced;")
+    a("    assign starved = (st == F_RD) & ~avail;")
     a("    integer gi;")
     a("")
     a("    always @(posedge clk or negedge rst_n) begin")
     a("        if (!rst_n) begin")
-    a("            st <= F_IDLE; ret <= F_DEC; pc <= {CAW{1'b0}};")
+    a("            st <= F_IDLE; ret <= F_DEC; rd <= 16'd0;")
+    a("            wgray_s1 <= 16'd0; wgray_s2 <= 16'd0; rgray <= 16'd0;")
+    a("            synced <= 1'b0; sync_cnt <= 2'd0; overflow <= 1'b0;")
     a(f"            gp_start <= {n}'d0; gp_entry <= 9'd0; gp_ext_we <= {n}'d0;")
     a("            gp_ext_waddr <= 7'd0; gp_ext_wdata <= 32'd0;")
     a("            ras_start <= 1'b0; ras_clear <= 1'b0; clear_color <= 8'd0;")
@@ -703,6 +742,11 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("            ev_tri <= 1'b0;")
     a("            ev_cull <= 1'b0;")
     a("            ev_rast <= 1'b0;")
+    a("            wgray_s1 <= wgray_tck;")
+    a("            wgray_s2 <= wgray_s1;")
+    a("            rgray <= rd ^ (rd >> 1);")
+    a(f"            if (synced && ((wsync - rd) > 16'd{cfg.cmd_words})) overflow <= 1'b1;")
+    a("            else if (clear_overflow) overflow <= 1'b0;")
     a("            // finished set-ups wait for their turn")
     a(f"            for (gi = 0; gi < {n}; gi = gi + 1) begin")
     a("                if (gp_done[gi] && !mode_vs[gi]) begin")
@@ -726,22 +770,28 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                end")
     a("            end")
     a("            case (st)")
-    a("                F_IDLE: if (kick) begin")
-    a("                    pc <= start_addr;")
-    a("                    st <= F_RD;")
-    a("                    ret <= F_DEC;")
+    a("                F_IDLE: begin")
+    a("                    if (!synced) begin")
+    a("                        // after reset, adopt the link's word count (nothing pending)")
+    a("                        rd <= wsync;")
+    a("                        sync_cnt <= sync_cnt + 2'd1;")
+    a("                        if (sync_cnt == 2'd3) synced <= 1'b1;")
+    a("                    end else if (kick) begin")
+    a("                        st <= F_RD;")
+    a("                        ret <= F_DEC;")
+    a("                    end")
     a("                end")
-    a("                F_RD: st <= ret;")
+    a("                F_RD: if (avail) st <= ret;")
     a("                F_DEC: begin")
     a("                    case (cmd_q[31:24])")
     a("                        C_CLEAR: begin")
     a("                            clear_color <= cmd_q[7:0];")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_CLR;")
     a("                        end")
     a("                        C_SETREG: if (!any_engaged) begin")
     a("                            rsel <= cmd_q[6:0];")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= F_SETREG;")
     a("                        end")
@@ -749,7 +799,7 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                            vbase <= cmd_q[23:16];")
     a("                            vcount <= cmd_q[15:0];")
     a("                            vk <= 16'd0;")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= (cmd_q[15:0] == 16'd0) ? F_DEC : F_VWAIT;")
     a("                        end")
@@ -757,37 +807,40 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                            tbase <= cmd_q[23:16];")
     a("                            tcount <= cmd_q[15:0];")
     a("                            tk <= 16'd0;")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= (cmd_q[15:0] == 16'd0) ? F_DEC : F_TIDX;")
     a("                        end")
     a("                        C_SET_VS: begin")
     a("                            vs_entry <= cmd_q[8:0];")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= F_DEC;")
     a("                        end")
     a("                        C_SET_SETUP: begin")
     a("                            setup_entry <= cmd_q[8:0];")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= F_DEC;")
     a("                        end")
     a("                        C_STATE: if (barrier_full) begin")
     a("                            ztest <= cmd_q[0];")
     a("                            zwrite <= cmd_q[1];")
-    a("                            pc <= pc + 1'b1;")
+    a("                            rd <= rd + 16'd1;")
     a("                            st <= F_RD;")
     a("                            ret <= F_DEC;")
     a("                        end")
-    a("                        default: st <= F_END;")
+    a("                        default: begin")
+    a("                            rd <= rd + 16'd1;  // consume the END")
+    a("                            st <= F_END;")
+    a("                        end")
     a("                    endcase")
     a("                end")
     a("                F_SETREG: begin")
     a(f"                    gp_ext_we <= {{{n}{{1'b1}}}};")
     a("                    gp_ext_waddr <= rsel;")
     a("                    gp_ext_wdata <= cmd_q;")
-    a("                    pc <= pc + 1'b1;")
+    a("                    rd <= rd + 16'd1;")
     a("                    st <= F_RD;")
     a("                    ret <= F_DEC;")
     a("                end")
@@ -801,7 +854,7 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                    gp_ext_wdata <= {{8{half[15]}}, half, 8'd0};")
     a("                    h <= h + 3'd1;")
     a("                    if (h[0]) begin")
-    a("                        pc <= pc + 1'b1;")
+    a("                        rd <= rd + 16'd1;")
     a("                        if (h == 3'd5) begin")
     a("                            gp_start[vs_ptr] <= 1'b1;")
     a("                            gp_entry <= vs_entry;")
@@ -824,7 +877,7 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                    tidx0 <= t0_sum[VSB-1:0];")
     a("                    tidx1 <= t1_sum[VSB-1:0];")
     a("                    tidx2 <= t2_sum[VSB-1:0];")
-    a("                    pc <= pc + 1'b1;")
+    a("                    rd <= rd + 16'd1;")
     a("                    st <= F_TWAIT;")
     a("                end")
     a("                F_TWAIT: if (!engaged[tri_ptr] && !finished[tri_ptr]) begin")
@@ -1229,19 +1282,22 @@ _TOP = """`timescale 1ns/1ps
 
 // WGPU top: MMIO register file + event counters around the command
 // processor, geometry processor and raster array. Bulk traffic (command
-// upload, framebuffer readback) uses the separate side-band ports, clocked
-// by the host link (JTAG TCK on the board).
+// stream, framebuffer readback) uses the separate side-band ports, clocked
+// by the host link (JTAG TCK on the board). The command buffer is a ring: a
+// kick runs until the next END, consuming words as the link delivers them.
 //
 // MMIO map (word addresses):
-//   0x00 CTRL    W  bit0 kick (ignored while busy), bit1 clear counters
-//   0x01 STATUS  R  bit0 busy, bit1 done (sticky until next kick)
-//   0x02 START   RW command-buffer start address of the next kick
+//   0x00 CTRL    W  bit0 kick (ignored while busy), bit1 clear counters,
+//                   bit2 clear the overflow flag
+//   0x01 STATUS  R  bit0 busy, bit1 done (sticky until next kick),
+//                   bit2 overflow (host wrote more than the ring holds; sticky)
+//   0x02 RDCOUNT R  command words consumed (free-running, 16 bit)
 //   0x03 ID      R  0x57475055 ("WGPU")
 //   0x04 LANES   R  {lanes_y[15:0], lanes_x[15:0]}
 //   0x05 SIZE    R  {height[15:0], width[15:0]}
 //   0x06 FEATURE R  bit0 depth, bit1 gouraud, bit2 dither
 //   0x07 CMDWRDS R  command-buffer words
-//   0x08 CYCLES  R  clocks from the last kick to idle
+//   0x08 CYCLES  R  clocks from the last kick to idle (includes STARVED)
 //   0x09 GPBUSY  R  clocks with at least one geometry core busy
 //   0x0A RSBUSY  R  raster-array busy clocks
 //   0x0B VERTS   R  vertices shaded
@@ -1253,6 +1309,8 @@ _TOP = """`timescale 1ns/1ps
 //   0x11 STEPS   R  lockstep traversal positions
 //   0x12 VERSION R  emitter/ABI version
 //   0x13 GPCORES R  number of geometry cores
+//   0x14 WRCOUNT R  command words written by the host link (synchronised)
+//   0x15 STARVED R  clocks since the last kick spent waiting for command words
 module wgpu_top (
     input  wire        clk,
     input  wire        rst_n,
@@ -1264,8 +1322,10 @@ module wgpu_top (
     output reg         mmio_readdatavalid,
     input  wire        cmd_wr_clk,
     input  wire        cmd_wr_en,
-    input  wire [@@CAW1@@:0] cmd_wr_addr,
+    input  wire [15:0] cmd_wr_index,
     input  wire [31:0] cmd_wr_data,
+    input  wire [15:0] cmd_wr_count,
+    output wire [15:0] cmd_rd_count,
     input  wire        rb_clk,
     input  wire [@@FBP1@@:0] rb_addr,
     output wire [7:0]  rb_data,
@@ -1273,9 +1333,12 @@ module wgpu_top (
     output wire        status_done
 );
     reg kick;
-    reg [@@CAW1@@:0] start_addr;
     reg done_sticky;
     reg clear_counters;
+    reg clear_overflow;
+    wire front_starved, front_overflow;
+    wire [15:0] front_rd_count, front_wr_count;
+    reg [31:0] c_starved;
     reg [31:0] c_cycles, c_gp, c_rs, c_verts, c_tris, c_cull, c_rast, c_pixt, c_pixw, c_steps;
 
     wire front_busy;
@@ -1296,8 +1359,10 @@ module wgpu_top (
 
     wgpu_front front_u (
         .clk(clk), .rst_n(rst_n),
-        .cmd_wr_clk(cmd_wr_clk), .cmd_wr_en(cmd_wr_en), .cmd_wr_addr(cmd_wr_addr), .cmd_wr_data(cmd_wr_data),
-        .kick(kick), .start_addr(start_addr), .busy(front_busy),
+        .cmd_wr_clk(cmd_wr_clk), .cmd_wr_en(cmd_wr_en), .cmd_wr_index(cmd_wr_index), .cmd_wr_data(cmd_wr_data),
+        .cmd_wr_count(cmd_wr_count), .cmd_rd_count(cmd_rd_count),
+        .kick(kick), .clear_overflow(clear_overflow), .busy(front_busy), .starved(front_starved),
+        .overflow(front_overflow), .rd_count(front_rd_count), .wr_count(front_wr_count),
         .gp_start(gp_start), .gp_entry(gp_entry), .gp_busy(gp_busy), .gp_done(gp_done), .gp_culled(gp_culled),
         .gp_ext_we(gp_ext_we), .gp_ext_waddr(gp_ext_waddr), .gp_ext_wdata(gp_ext_wdata),
         .gp_out_valid(gp_out_valid), .gp_out_port(gp_out_port), .gp_out_data(gp_out_data), .gp_out_ready(gp_out_ready),
@@ -1325,7 +1390,8 @@ module wgpu_top (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             kick <= 1'b0;
-            start_addr <= {@@CAW@@{1'b0}};
+            clear_overflow <= 1'b0;
+            c_starved <= 32'd0;
             done_sticky <= 1'b0;
             clear_counters <= 1'b0;
             busy_d <= 1'b0;
@@ -1336,6 +1402,7 @@ module wgpu_top (
         end else begin
             kick <= 1'b0;
             clear_counters <= 1'b0;
+            clear_overflow <= 1'b0;
             busy_d <= front_busy;
             if (mmio_write) begin
                 case (mmio_address)
@@ -1345,8 +1412,8 @@ module wgpu_top (
                             done_sticky <= 1'b0;
                         end
                         clear_counters <= mmio_writedata[1];
+                        clear_overflow <= mmio_writedata[2];
                     end
-                    8'h02: start_addr <= mmio_writedata[@@CAW1@@:0];
                     default: ;
                 endcase
             end
@@ -1354,7 +1421,10 @@ module wgpu_top (
             if (clear_counters) begin
                 c_cycles <= 32'd0; c_gp <= 32'd0; c_rs <= 32'd0; c_verts <= 32'd0; c_tris <= 32'd0;
                 c_cull <= 32'd0; c_rast <= 32'd0; c_pixt <= 32'd0; c_pixw <= 32'd0; c_steps <= 32'd0;
+                c_starved <= 32'd0;
             end else begin
+                if (kick) c_starved <= 32'd0;
+                else if (front_starved) c_starved <= c_starved + 32'd1;
                 if (kick) c_cycles <= 32'd0;
                 else if (front_busy) c_cycles <= c_cycles + 32'd1;
                 if (|gp_busy) c_gp <= c_gp + 32'd1;
@@ -1370,8 +1440,8 @@ module wgpu_top (
             mmio_readdatavalid <= mmio_read;
             if (mmio_read) begin
                 case (mmio_address)
-                    8'h01: mmio_readdata <= {30'd0, done_sticky, front_busy};
-                    8'h02: mmio_readdata <= {{@@CAWPAD@@{1'b0}}, start_addr};
+                    8'h01: mmio_readdata <= {29'd0, front_overflow, done_sticky, front_busy};
+                    8'h02: mmio_readdata <= {16'd0, front_rd_count};
                     8'h03: mmio_readdata <= `WGPU_ID;
                     8'h04: mmio_readdata <= {16'd@@NY@@, 16'd@@NX@@};
                     8'h05: mmio_readdata <= {16'd@@H@@, 16'd@@W@@};
@@ -1387,8 +1457,10 @@ module wgpu_top (
                     8'h0F: mmio_readdata <= c_pixt;
                     8'h10: mmio_readdata <= c_pixw;
                     8'h11: mmio_readdata <= c_steps;
-                    8'h12: mmio_readdata <= 32'd2;
+                    8'h12: mmio_readdata <= 32'd3;
                     8'h13: mmio_readdata <= 32'd@@N@@;
+                    8'h14: mmio_readdata <= {16'd0, front_wr_count};
+                    8'h15: mmio_readdata <= c_starved;
                     default: mmio_readdata <= 32'd0;
                 endcase
             end
