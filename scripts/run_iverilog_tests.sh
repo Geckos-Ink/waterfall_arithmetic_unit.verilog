@@ -143,4 +143,17 @@ for i in "${!STATION_PROGRAM_CONFIGS[@]}"; do
     "tests/rtl/${tb_name}.v"
 done
 
+# WGPU (3D rasterizer generator): render demo scenes through the generated RTL
+# and require a byte-exact framebuffer plus identical event counters against
+# the reference model, for the multi-core board config and the 1-core twin;
+# then once through the DE0-Nano bridge with a virtual-JTAG scan model.
+for gpu_cfg in wgpu_de0_nano wgpu_de0_nano_1core; do
+  for scene in triangle cube; do
+    echo "[iverilog] WGPU ${gpu_cfg} scene=${scene}"
+    python3 -m waugen gpu-sim --config "src/python/configs/${gpu_cfg}.json" --scene "$scene" --work "$ROOT_BUILD_DIR/${gpu_cfg}_${scene}"
+  done
+done
+echo "[iverilog] WGPU board bridge (vJTAG stream) parity"
+python3 tests/python/test_gpu_rtl.py GpuRtlParityTests.test_triangle_through_board_bridge
+
 echo "All iverilog tests passed"

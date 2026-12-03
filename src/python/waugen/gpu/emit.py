@@ -1,0 +1,1458 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# See LICENSE at the repository root.
+
+"""WGPU RTL emission (text rendering only; no placement or scheduling).
+
+Every structural decision is derived from the config and the assembled
+program image: the geometry processor gets exactly the opcodes, multiply
+shift amounts and shift-immediate amounts the programs use; pixel lanes get
+exactly the accumulators the enabled features need, with their dither
+threshold and init enables folded into per-lane constants.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+try:
+    from veribuilder import VerilogHeader, VerilogProject
+except ModuleNotFoundError as exc:
+    if exc.name != "veribuilder":
+        raise
+    _VERIBUILDER_SRC = Path(__file__).resolve().parents[4] / "thirds" / "veribuilder" / "src"
+    if _VERIBUILDER_SRC.exists():
+        sys.path.insert(0, str(_VERIBUILDER_SRC))
+    from veribuilder import VerilogHeader, VerilogProject
+
+from .config import GpuConfig
+from .isa import OPCODES, PROG_WORDS, ProgramImage
+from .model import (
+    BAYER4,
+    COLOR_BITS,
+    COLOR_FRAC,
+    DEPTH_BITS,
+    DEPTH_FRAC,
+    EDGE_BITS,
+    PARAM_BX0,
+    PARAM_BX1,
+    PARAM_BY0,
+    PARAM_BY1,
+    lane_attributes,
+)
+from .resources import estimate
+from .shaders import ABI
+
+_SPDX_IDENTIFIER = "PolyForm-Noncommercial-1.0.0"
+_LICENSE_REF_TEXT = "See LICENSE at the repository root."
+
+_ATTR_NAMES = {0: "e0", 1: "e1", 2: "e2", 3: "z", 4: "r", 5: "g", 6: "b"}
+
+
+def _fill(template: str, **values: object) -> str:
+    out = template
+    for key, value in values.items():
+        out = out.replace(f"@@{key}@@", str(value))
+    if "@@" in out:
+        start = out.index("@@")
+        raise KeyError(f"unfilled template field near {out[start:start + 40]!r}")
+    return out
+
+
+# =============================================================================
+# wgpu_defs.vh
+# =============================================================================
+def _render_defs(cfg: GpuConfig, image: ProgramImage) -> str:
+    f = cfg.features
+    lines = [
+        "// WGPU generated configuration macros (single owner: gpu/emit.py).",
+        "`ifndef WGPU_DEFS_VH",
+        "`define WGPU_DEFS_VH",
+        f"`define WGPU_WIDTH {cfg.width}",
+        f"`define WGPU_HEIGHT {cfg.height}",
+        f"`define WGPU_LANES_X {cfg.lanes_x}",
+        f"`define WGPU_LANES_Y {cfg.lanes_y}",
+        f"`define WGPU_LANES {cfg.lanes}",
+        f"`define WGPU_LANE_BITS {cfg.lane_bits}",
+        f"`define WGPU_BLOCK_ADDR_BITS {cfg.block_addr_bits}",
+        f"`define WGPU_FB_PTR_BITS {cfg.block_addr_bits + cfg.lane_bits}",
+        f"`define WGPU_CMD_WORDS {cfg.cmd_words}",
+        f"`define WGPU_CMD_ADDR_BITS {cfg.cmd_addr_bits}",
+        f"`define WGPU_VERTEX_SLOTS {cfg.vertex_slots}",
+        f"`define WGPU_PROG_WORDS {PROG_WORDS}",
+        f"`define WGPU_FEATURE_DEPTH {int(f.depth_test)}",
+        f"`define WGPU_FEATURE_GOURAUD {int(f.gouraud)}",
+        f"`define WGPU_FEATURE_DITHER {int(f.dither)}",
+        f"`define WGPU_ID 32'h57475055",
+    ]
+    for name, addr in sorted(image.entries.items(), key=lambda kv: kv[1]):
+        lines.append(f"`define WGPU_ENTRY_{name.upper()} {addr}")
+    lines.append("`endif")
+    return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# wgpu_ram_be.v -- dual-clock simple dual-port RAM, two byte lanes
+# =============================================================================
+_RAM_BE = """`timescale 1ns/1ps
+
+// Dual-clock simple dual-port RAM with two byte enables (one byte per pixel
+// lane). Write port: rasterizer clock. Read port: readback clock (JTAG TCK on
+// the board). Registered read address, unregistered output.
+module wgpu_ram_be #(
+    parameter integer AW = 9
+) (
+    input  wire          wclk,
+    input  wire          we,
+    input  wire [1:0]    be,
+    input  wire [AW-1:0] waddr,
+    input  wire [15:0]   wdata,
+    input  wire          rclk,
+    input  wire [AW-1:0] raddr,
+    output wire [15:0]   q
+);
+`ifdef WGPU_ALTSYNCRAM
+    altsyncram #(
+        .operation_mode("DUAL_PORT"),
+        .width_a(16), .widthad_a(AW), .numwords_a(1 << AW),
+        .width_b(16), .widthad_b(AW), .numwords_b(1 << AW),
+        .width_byteena_a(2), .byte_size(8),
+        .address_reg_b("CLOCK1"),
+        .outdata_reg_b("UNREGISTERED"),
+        .clock_enable_input_a("BYPASS"),
+        .clock_enable_input_b("BYPASS"),
+        .clock_enable_output_b("BYPASS"),
+        .read_during_write_mode_mixed_ports("DONT_CARE"),
+        .power_up_uninitialized("FALSE"),
+        .ram_block_type("M9K"),
+        .intended_device_family("Cyclone IV E"),
+        .lpm_type("altsyncram")
+    ) ram_u (
+        .clock0(wclk),
+        .wren_a(we),
+        .byteena_a(be),
+        .address_a(waddr),
+        .data_a(wdata),
+        .clock1(rclk),
+        .address_b(raddr),
+        .q_b(q),
+        .aclr0(1'b0), .aclr1(1'b0),
+        .addressstall_a(1'b0), .addressstall_b(1'b0),
+        .byteena_b(1'b1),
+        .clocken0(1'b1), .clocken1(1'b1), .clocken2(1'b1), .clocken3(1'b1),
+        .data_b({16{1'b1}}),
+        .eccstatus(),
+        .q_a(),
+        .rden_a(1'b1),
+        .rden_b(1'b1),
+        .wren_b(1'b0)
+    );
+`else
+    reg [15:0] mem [0:(1 << AW) - 1];
+    reg [15:0] q_r;
+    integer i;
+    initial begin
+        for (i = 0; i < (1 << AW); i = i + 1) mem[i] = 16'd0;
+    end
+    always @(posedge wclk) begin
+        if (we && be[0]) mem[waddr][7:0] <= wdata[7:0];
+        if (we && be[1]) mem[waddr][15:8] <= wdata[15:8];
+    end
+    always @(posedge rclk) q_r <= mem[raddr];
+    assign q = q_r;
+`endif
+endmodule
+"""
+
+
+# =============================================================================
+# wgpu_gp.v -- geometry processor
+# =============================================================================
+_GP = """`timescale 1ns/1ps
+`include "wgpu_defs.vh"
+
+// Geometry processor: runs the vertex shader and the triangle-setup program
+// from one ROM. Two clocks per instruction (A: operand fetch, B: execute and
+// write back), so register reads always follow the previous write and no
+// forwarding is needed. Only the opcodes / shift amounts the generated
+// programs use are implemented: @@USAGE@@
+module wgpu_gp (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        start,
+    input  wire [8:0]  entry,
+    output wire        busy,
+    output reg         done_pulse,
+    output reg         culled,
+    input  wire        ext_we,
+    input  wire [6:0]  ext_waddr,
+    input  wire [31:0] ext_wdata,
+    output wire        out_valid,
+    output wire [7:0]  out_port,
+    output wire [31:0] out_data,
+    input  wire        out_ready
+);
+    localparam [2:0] S_IDLE = 3'd0, S_F = 3'd1, S_A = 3'd2, S_B = 3'd3, S_DIV = 3'd4, S_DW = 3'd5;
+@@OPCODES@@
+    reg [2:0]  st;
+    reg [@@PCW1@@:0]  pc;
+    reg [31:0] instr_q;
+    reg [31:0] ir;
+    reg [31:0] acc;
+
+    // Program ROM (@@ROM_WORDS@@ words in use).
+    always @(posedge clk) begin
+        case (pc)
+@@ROM@@
+            default: instr_q <= 32'h00000000;
+        endcase
+    end
+
+    wire [5:0]  op  = ir[31:26];
+    wire [6:0]  fd  = ir[25:19];
+    wire [6:0]  fa  = ir[18:12];
+    wire [6:0]  fb  = ir[11:5];
+    wire [4:0]  fsh = ir[4:0];
+    wire [11:0] imm = ir[11:0];
+
+    // Register file: two copies so both operands are read in one clock.
+    wire [6:0] rf_ra = (st == S_A) ? instr_q[18:12] : fa;
+    wire [6:0] rf_rb = (st == S_A) ? instr_q[11:5] : fb;
+    reg [31:0] rfa [0:127];
+    reg [31:0] rfb [0:127];
+    reg [31:0] qa;
+    reg [31:0] qb;
+    reg        rf_we;
+    reg [6:0]  rf_wa;
+    reg [31:0] rf_wd;
+    integer ri;
+    initial begin
+        for (ri = 0; ri < 128; ri = ri + 1) begin
+            rfa[ri] = 32'd0;
+            rfb[ri] = 32'd0;
+        end
+    end
+    always @(posedge clk) begin
+        if (rf_we) begin
+            rfa[rf_wa] <= rf_wd;
+            rfb[rf_wa] <= rf_wd;
+        end
+        qa <= rfa[rf_ra];
+        qb <= rfb[rf_rb];
+    end
+    wire [31:0] va = (fa == 7'd0) ? 32'd0 : qa;
+    wire [31:0] vb = (fb == 7'd0) ? 32'd0 : qb;
+@@MUL_BLOCK@@
+@@DIV_DECL@@
+    reg [31:0] res;
+    reg        res_we;
+    always @(*) begin
+        res = 32'd0;
+        res_we = 1'b0;
+        case (op)
+@@ALU_CASES@@
+            default: ;
+        endcase
+    end
+
+    always @(*) begin
+        rf_we = 1'b0;
+        rf_wa = fd;
+        rf_wd = res;
+        if (st == S_IDLE) begin
+            rf_we = ext_we;
+            rf_wa = ext_waddr;
+            rf_wd = ext_wdata;
+        end else if (st == S_B) begin
+            rf_we = res_we;
+        end@@DIV_WRITE@@
+    end
+
+    assign busy = (st != S_IDLE);
+    assign out_valid = (st == S_B) && (op == OP_OUT);
+    assign out_port = imm[7:0];
+    assign out_data = va;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            st <= S_IDLE;
+            pc <= @@PCW@@'d0;
+            ir <= 32'd0;
+            acc <= 32'd0;
+            done_pulse <= 1'b0;
+            culled <= 1'b0;@@DIV_RESET@@
+        end else begin
+            done_pulse <= 1'b0;
+            case (st)
+                S_IDLE: if (start) begin
+                    pc <= entry[@@PCW1@@:0];
+                    st <= S_F;
+                end
+                S_F: st <= S_A;
+                S_A: begin
+                    ir <= instr_q;
+                    pc <= pc + @@PCW@@'d1;
+                    st <= S_B;
+                end
+                S_B: begin@@ACC_UPDATE@@
+                    case (op)
+                        OP_END: begin
+                            st <= S_IDLE;
+                            done_pulse <= 1'b1;
+                            culled <= 1'b0;
+                        end
+                        OP_CULL: begin
+                            if ($signed(va) <= 0) begin
+                                st <= S_IDLE;
+                                done_pulse <= 1'b1;
+                                culled <= 1'b1;
+                            end else begin
+                                st <= S_A;
+                            end
+                        end
+                        OP_OUT: if (out_ready) st <= S_A;@@DIV_ISSUE@@
+                        default: st <= S_A;
+                    endcase
+                end@@DIV_STATES@@
+                default: st <= S_IDLE;
+            endcase
+        end
+    end
+endmodule
+"""
+
+_DIV_DECL = """
+    // Sequential restoring divider for DIV: trunc((a << 16) / b), saturated.
+    reg [47:0] dq;
+    reg [32:0] drem;
+    reg [31:0] dvs;
+    reg        dneg;
+    reg        dzero;
+    reg [5:0]  dcnt;
+    wire [32:0] dsh  = {drem[31:0], dq[47]};
+    wire [33:0] dsub = {1'b0, dsh} - {2'b00, dvs};
+    wire [31:0] abs_a = va[31] ? (~va + 32'd1) : va;
+    wire [31:0] abs_b = vb[31] ? (~vb + 32'd1) : vb;
+    wire q_ovf_pos = |dq[47:31];
+    wire q_ovf_neg = (|dq[47:32]) | (dq[31] & (|dq[30:0]));
+    wire [31:0] div_res = dzero ? 32'd0 :
+        (dneg ? (q_ovf_neg ? 32'h80000000 : (~dq[31:0] + 32'd1))
+              : (q_ovf_pos ? 32'h7FFFFFFF : dq[31:0]));
+"""
+
+_DIV_WRITE = """ else if (st == S_DW) begin
+            rf_we = 1'b1;
+            rf_wd = div_res;
+        end"""
+
+_DIV_RESET = """
+            dq <= 48'd0;
+            drem <= 33'd0;
+            dvs <= 32'd0;
+            dneg <= 1'b0;
+            dzero <= 1'b0;
+            dcnt <= 6'd0;"""
+
+_DIV_ISSUE = """
+                        OP_DIV: begin
+                            dq <= {abs_a, 16'd0};
+                            drem <= 33'd0;
+                            dvs <= abs_b;
+                            dneg <= va[31] ^ vb[31];
+                            dzero <= (vb == 32'd0);
+                            dcnt <= 6'd47;
+                            st <= S_DIV;
+                        end"""
+
+_DIV_STATES = """
+                S_DIV: begin
+                    if (!dsub[33]) begin
+                        drem <= dsub[32:0];
+                        dq <= {dq[46:0], 1'b1};
+                    end else begin
+                        drem <= dsh;
+                        dq <= {dq[46:0], 1'b0};
+                    end
+                    if (dcnt == 6'd0) st <= S_DW;
+                    else dcnt <= dcnt - 6'd1;
+                end
+                S_DW: st <= S_A;"""
+
+
+def _shr_expr(k: int) -> str:
+    return "va" if k == 0 else f"{{{{{k}{{va[31]}}}}, va[31:{k}]}}"
+
+
+def _shl_expr(k: int) -> str:
+    return "va" if k == 0 else f"{{va[{31 - k}:0], {k}'d0}}"
+
+
+def _render_gp(cfg: GpuConfig, image: ProgramImage) -> str:
+    usage = image.usage()
+    ops = usage["ops"]
+    for required in ("OUT", "END", "CULL"):
+        if required not in ops:
+            ops = ops + [required]
+    opcode_lines = "\n".join(f"    localparam [5:0] OP_{name} = 6'd{OPCODES[name]};" for name in ops)
+    pcw = max(8, (len(image.instrs) - 1).bit_length())
+    rom_lines = "\n".join(
+        f"            {pcw}'d{addr}: instr_q <= 32'h{word:08X};" for addr, word in enumerate(image.words())
+    )
+    cases: list[str] = []
+
+    def case(name: str, body: str) -> None:
+        if name in ops:
+            cases.append(f"            OP_{name}: begin {body} res_we = 1'b1; end")
+
+    case("ADD", "res = va + vb;")
+    case("SUB", "res = va - vb;")
+    case("MIN", "res = ($signed(va) < $signed(vb)) ? va : vb;")
+    case("MAX", "res = ($signed(va) < $signed(vb)) ? vb : va;")
+    case("ADDI", "res = va + {{20{imm[11]}}, imm};")
+    case("ANDI", "res = va & {{20{imm[11]}}, imm};")
+    case("MUL", "res = mres;")
+    case("MAD", "res = acc + mres;")
+    if "SHRI" in ops:
+        arms = " ".join(f"5'd{k}: res = {_shr_expr(k)};" for k in usage["shri_amounts"])
+        cases.append(f"            OP_SHRI: begin case (imm[4:0]) {arms} default: res = va; endcase res_we = 1'b1; end")
+    if "SHLI" in ops:
+        arms = " ".join(f"5'd{k}: res = {_shl_expr(k)};" for k in usage["shli_amounts"])
+        cases.append(f"            OP_SHLI: begin case (imm[4:0]) {arms} default: res = va; endcase res_we = 1'b1; end")
+    has_mul = "MUL" in ops or "MAD" in ops
+    mul_block = ""
+    if has_mul:
+        arms = "\n".join(
+            f"            5'd{k}: mres = prod[{k + 31}:{k}];" for k in usage["mul_shifts"]
+        )
+        mul_block = f"""
+    // 32x32 signed multiply; only the product shifts the programs use.
+    wire signed [63:0] prod = $signed(va) * $signed(vb);
+    reg [31:0] mres;
+    always @(*) begin
+        case (fsh)
+{arms}
+            default: mres = prod[31:0];
+        endcase
+    end"""
+    has_div = "DIV" in ops
+    usage_text = (
+        f"ops={','.join(ops)}; mul_shifts={usage['mul_shifts']}; "
+        f"shri={usage['shri_amounts']}; shli={usage['shli_amounts']}"
+    )
+    return _fill(
+        _GP,
+        USAGE=usage_text,
+        PCW=pcw,
+        PCW1=pcw - 1,
+        OPCODES=opcode_lines,
+        ROM_WORDS=len(image.instrs),
+        ROM=rom_lines,
+        MUL_BLOCK=mul_block,
+        DIV_DECL=_DIV_DECL if has_div else "",
+        ALU_CASES="\n".join(cases),
+        DIV_WRITE=_DIV_WRITE if has_div else "",
+        DIV_RESET=_DIV_RESET if has_div else "",
+        ACC_UPDATE=(
+            "\n                    if (op == OP_MUL || op == OP_MAD) acc <= res;"
+            if ("MUL" in ops and "MAD" in ops)
+            else ("\n                    if (op == OP_MUL) acc <= res;" if "MUL" in ops else "")
+        ),
+        DIV_ISSUE=_DIV_ISSUE if has_div else "",
+        DIV_STATES=_DIV_STATES if has_div else "",
+    )
+
+
+# =============================================================================
+# wgpu_front.v -- command processor
+# =============================================================================
+def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
+    """Command processor for ``cfg.geometry_cores`` geometry processors."""
+    n = cfg.geometry_cores
+    gw = max(1, (n - 1).bit_length())
+    caw = cfg.cmd_addr_bits
+    vsb = cfg.vslot_bits
+    vs = [name for name in cfg.programs if name.startswith("vs_")][0]
+    cntw = max(1, n.bit_length())
+    nxt = lambda r: f"(({r} == {gw}'d{n - 1}) ? {gw}'d0 : {r} + {gw}'d1)"  # noqa: E731
+    L: list[str] = []
+    a = L.append
+    a("`timescale 1ns/1ps")
+    a('`include "wgpu_defs.vh"')
+    a("")
+    a(f"// Command processor for {n} geometry core(s). Vertices and triangles are")
+    a("// dispatched round-robin to idle cores; set-up triangles retire strictly in")
+    a("// submission order through a token, so the raster array sees exactly the")
+    a("// sequential order and results stay bit-exact. Barriers only where data")
+    a("// depends on it: TRIS waits for running vertex shaders, SETREG for idle")
+    a("// cores, CLEAR/STATE/END for every triangle to retire.")
+    a("module wgpu_front (")
+    a("    input  wire            clk,")
+    a("    input  wire            rst_n,")
+    a("    input  wire            cmd_wr_clk,")
+    a("    input  wire            cmd_wr_en,")
+    a(f"    input  wire [{caw - 1}:0] cmd_wr_addr,")
+    a("    input  wire [31:0]     cmd_wr_data,")
+    a("    input  wire            kick,")
+    a(f"    input  wire [{caw - 1}:0] start_addr,")
+    a("    output wire            busy,")
+    a(f"    output reg  [{n - 1}:0] gp_start,")
+    a("    output reg  [8:0]      gp_entry,")
+    a(f"    input  wire [{n - 1}:0] gp_busy,")
+    a(f"    input  wire [{n - 1}:0] gp_done,")
+    a(f"    input  wire [{n - 1}:0] gp_culled,")
+    a(f"    output reg  [{n - 1}:0] gp_ext_we,")
+    a("    output reg  [6:0]      gp_ext_waddr,")
+    a("    output reg  [31:0]     gp_ext_wdata,")
+    a(f"    input  wire [{n - 1}:0] gp_out_valid,")
+    a(f"    input  wire [{8 * n - 1}:0] gp_out_port,")
+    a(f"    input  wire [{32 * n - 1}:0] gp_out_data,")
+    a(f"    output wire [{n - 1}:0] gp_out_ready,")
+    a("    output wire            param_we,")
+    a("    output wire [4:0]      param_idx,")
+    a("    output wire [31:0]     param_data,")
+    a("    output reg             ras_start,")
+    a("    output reg             ras_clear,")
+    a("    output reg  [7:0]      clear_color,")
+    a("    output reg             ztest,")
+    a("    output reg             zwrite,")
+    a("    input  wire            ras_busy,")
+    a(f"    output wire [{cntw - 1}:0] ev_vert_n,")
+    a("    output reg             ev_tri,")
+    a("    output reg             ev_cull,")
+    a("    output reg             ev_rast")
+    a(");")
+    a(f"    localparam integer CAW = {caw};")
+    a(f"    localparam integer VSB = {vsb};")
+    a("    localparam integer VAW = VSB + 3;")
+    a("    localparam [3:0] F_IDLE = 4'd0, F_RD = 4'd1, F_DEC = 4'd2, F_SETREG = 4'd3,")
+    a("                     F_VWAIT = 4'd4, F_VH = 4'd5, F_VNEXT = 4'd6, F_TIDX = 4'd7,")
+    a("                     F_TWAIT = 4'd8, F_TCOPY = 4'd9, F_TNEXT = 4'd10, F_CLR = 4'd11, F_END = 4'd12;")
+    a("    localparam [7:0] C_END = 8'h00, C_CLEAR = 8'h01, C_SETREG = 8'h02, C_VERTS = 8'h03,")
+    a("                     C_TRIS = 8'h04, C_SET_VS = 8'h05, C_SET_SETUP = 8'h06, C_STATE = 8'h07;")
+    a("")
+    a("    // ---- command buffer (dual clock) ----")
+    a("    reg [31:0] cmd_mem [0:(1 << CAW) - 1];")
+    a("    reg [31:0] cmd_q;")
+    a("    reg [CAW-1:0] pc;")
+    a("    integer ci;")
+    a("    initial begin")
+    a("        for (ci = 0; ci < (1 << CAW); ci = ci + 1) cmd_mem[ci] = 32'd0;")
+    a("    end")
+    a("    always @(posedge cmd_wr_clk) begin")
+    a("        if (cmd_wr_en) cmd_mem[cmd_wr_addr] <= cmd_wr_data;")
+    a("    end")
+    a("    always @(posedge clk) cmd_q <= cmd_mem[pc];")
+    a("")
+    a("    // ---- per-core dispatch state ----")
+    a(f"    reg [{n - 1}:0] mode_vs;")
+    a(f"    reg [{n - 1}:0] finished;")
+    a(f"    reg [{n - 1}:0] culled_f;")
+    a(f"    reg [{gw - 1}:0] token;")
+    a(f"    reg [{gw - 1}:0] vs_ptr;")
+    a(f"    reg [{gw - 1}:0] tri_ptr;")
+    a(f"    reg [VSB-1:0] vslot [0:{n - 1}];")
+    a("    // A core is engaged from its start pulse through its done pulse: in the")
+    a("    // done cycle it is neither busy nor yet marked finished.")
+    a(f"    wire [{n - 1}:0] engaged = gp_busy | gp_start | gp_done;")
+    a("    wire vs_running = |(engaged & mode_vs);")
+    a("    wire any_engaged = |engaged;")
+    a("    wire all_retired = ~any_engaged & ~(|finished);")
+    a("")
+    a("    // ---- vertex RAM: vertex-shader OUTs (arbitrated), triangle copies ----")
+    a("    reg [VSB-1:0] tidx0, tidx1, tidx2;")
+    a("    reg [4:0] cc;")
+    a("    reg [31:0] vram [0:(1 << VAW) - 1];")
+    a("    reg [31:0] vram_q;")
+    a("    reg [VSB-1:0] copy_slot;")
+    a("    always @(*) begin")
+    a("        case (cc[4:3])")
+    a("            2'd0: copy_slot = tidx0;")
+    a("            2'd1: copy_slot = tidx1;")
+    a("            default: copy_slot = tidx2;")
+    a("        endcase")
+    a("    end")
+    a("    wire [VAW-1:0] vram_ra = {copy_slot, cc[2:0]};")
+    a(f"    wire [{n - 1}:0] vs_req = gp_out_valid & mode_vs;")
+    a(f"    wire [{n - 1}:0] vs_grant = vs_req & (~vs_req + {n}'d1);")
+    a("    reg [7:0] vs_port;")
+    a("    reg [31:0] vs_data;")
+    a("    reg [VSB-1:0] vs_slot;")
+    a("    always @(*) begin")
+    a("        vs_port = 8'd0;")
+    a("        vs_data = 32'd0;")
+    a("        vs_slot = {VSB{1'b0}};")
+    for k in range(n):
+        kw = "if" if k == 0 else "else if"
+        a(f"        {kw} (vs_req[{k}]) begin")
+        a(f"            vs_port = gp_out_port[{8 * k + 7}:{8 * k}];")
+        a(f"            vs_data = gp_out_data[{32 * k + 31}:{32 * k}];")
+        a(f"            vs_slot = vslot[{k}];")
+        a("        end")
+    a("    end")
+    a("    wire vram_we = (|vs_req) & (vs_port < 8'd8);")
+    a("    wire [VAW-1:0] vram_wa = {vs_slot, vs_port[2:0]};")
+    a("    integer vi;")
+    a("    initial begin")
+    a("        for (vi = 0; vi < (1 << VAW); vi = vi + 1) vram[vi] = 32'd0;")
+    a("    end")
+    a("    always @(posedge clk) begin")
+    a("        if (vram_we) vram[vram_wa] <= vs_data;")
+    a("        vram_q <= vram[vram_ra];")
+    a("    end")
+    a("")
+    a("    // ---- set-up OUTs: only the token holder may write raster parameters ----")
+    a("    reg tk_valid;")
+    a("    reg [7:0] tk_port;")
+    a("    reg [31:0] tk_data;")
+    a("    always @(*) begin")
+    a("        case (token)")
+    for k in range(n):
+        a(f"            {gw}'d{k}: begin tk_valid = gp_out_valid[{k}] & ~mode_vs[{k}]; "
+          f"tk_port = gp_out_port[{8 * k + 7}:{8 * k}]; tk_data = gp_out_data[{32 * k + 31}:{32 * k}]; end")
+    a("            default: begin tk_valid = 1'b0; tk_port = 8'd0; tk_data = 32'd0; end")
+    a("        endcase")
+    a("    end")
+    a("    // ras_start is checked too: the raster is still idle in the cycle it")
+    a("    // samples the start pulse, and the parameters must not change under it.")
+    a("    wire ras_free = ~ras_busy & ~ras_start;")
+    a("    assign param_we = tk_valid & ras_free & (tk_port < 8'd25);")
+    a("    assign param_idx = tk_port[4:0];")
+    a("    assign param_data = tk_data;")
+    for k in range(n):
+        a(f"    assign gp_out_ready[{k}] = mode_vs[{k}] ? vs_grant[{k}] : ((token == {gw}'d{k}) & ras_free);")
+    vterms = " + ".join(f"{{{{{cntw - 1}{{1'b0}}}}, gp_done[{k}] & mode_vs[{k}]}}" if cntw > 1 else f"(gp_done[{k}] & mode_vs[{k}])" for k in range(n))
+    a(f"    assign ev_vert_n = {vterms};")
+    a("")
+    a("    // ---- sequencer ----")
+    a("    reg [3:0] st;")
+    a("    reg [3:0] ret;")
+    a("    reg [6:0] rsel;")
+    a("    reg [7:0] vbase;")
+    a("    reg [15:0] vcount;")
+    a("    reg [15:0] vk;")
+    a("    reg [2:0] h;")
+    a("    reg [7:0] tbase;")
+    a("    reg [15:0] tcount;")
+    a("    reg [15:0] tk;")
+    a("    reg [8:0] vs_entry;")
+    a("    reg [8:0] setup_entry;")
+    a("    wire [15:0] half = h[0] ? cmd_q[31:16] : cmd_q[15:0];")
+    a("    wire [7:0] slot_sum = vbase + vk[7:0];")
+    a("    wire [7:0] t0_sum = tbase + cmd_q[7:0];")
+    a("    wire [7:0] t1_sum = tbase + cmd_q[15:8];")
+    a("    wire [7:0] t2_sum = tbase + cmd_q[23:16];")
+    a("    wire barrier_full = all_retired & ~ras_busy & ~ras_start;")
+    a("    assign busy = (st != F_IDLE);")
+    a("    integer gi;")
+    a("")
+    a("    always @(posedge clk or negedge rst_n) begin")
+    a("        if (!rst_n) begin")
+    a("            st <= F_IDLE; ret <= F_DEC; pc <= {CAW{1'b0}};")
+    a(f"            gp_start <= {n}'d0; gp_entry <= 9'd0; gp_ext_we <= {n}'d0;")
+    a("            gp_ext_waddr <= 7'd0; gp_ext_wdata <= 32'd0;")
+    a("            ras_start <= 1'b0; ras_clear <= 1'b0; clear_color <= 8'd0;")
+    a("            ztest <= 1'b1; zwrite <= 1'b1;")
+    a("            ev_tri <= 1'b0; ev_cull <= 1'b0; ev_rast <= 1'b0;")
+    a(f"            mode_vs <= {n}'d0; finished <= {n}'d0; culled_f <= {n}'d0;")
+    a(f"            token <= {gw}'d0; vs_ptr <= {gw}'d0; tri_ptr <= {gw}'d0;")
+    a(f"            for (gi = 0; gi < {n}; gi = gi + 1) vslot[gi] <= {{VSB{{1'b0}}}};")
+    a("            tidx0 <= {VSB{1'b0}}; tidx1 <= {VSB{1'b0}}; tidx2 <= {VSB{1'b0}};")
+    a("            cc <= 5'd0; rsel <= 7'd0; vbase <= 8'd0; vcount <= 16'd0; vk <= 16'd0; h <= 3'd0;")
+    a("            tbase <= 8'd0; tcount <= 16'd0; tk <= 16'd0;")
+    a(f"            vs_entry <= 9'd{image.entries[vs]};")
+    a(f"            setup_entry <= 9'd{image.entries['setup']};")
+    a("        end else begin")
+    a(f"            gp_start <= {n}'d0;")
+    a(f"            gp_ext_we <= {n}'d0;")
+    a("            ras_start <= 1'b0;")
+    a("            ras_clear <= 1'b0;")
+    a("            ev_tri <= 1'b0;")
+    a("            ev_cull <= 1'b0;")
+    a("            ev_rast <= 1'b0;")
+    a("            // finished set-ups wait for their turn")
+    a(f"            for (gi = 0; gi < {n}; gi = gi + 1) begin")
+    a("                if (gp_done[gi] && !mode_vs[gi]) begin")
+    a("                    finished[gi] <= 1'b1;")
+    a("                    culled_f[gi] <= gp_culled[gi];")
+    a("                end")
+    a("            end")
+    a("            // in-order retirement")
+    a("            if (finished[token]) begin")
+    a("                if (culled_f[token]) begin")
+    a("                    ev_tri <= 1'b1;")
+    a("                    ev_cull <= 1'b1;")
+    a("                    finished[token] <= 1'b0;")
+    a(f"                    token <= {nxt('token')};")
+    a("                end else if (!ras_busy && !ras_start) begin")
+    a("                    ev_tri <= 1'b1;")
+    a("                    ev_rast <= 1'b1;")
+    a("                    ras_start <= 1'b1;")
+    a("                    finished[token] <= 1'b0;")
+    a(f"                    token <= {nxt('token')};")
+    a("                end")
+    a("            end")
+    a("            case (st)")
+    a("                F_IDLE: if (kick) begin")
+    a("                    pc <= start_addr;")
+    a("                    st <= F_RD;")
+    a("                    ret <= F_DEC;")
+    a("                end")
+    a("                F_RD: st <= ret;")
+    a("                F_DEC: begin")
+    a("                    case (cmd_q[31:24])")
+    a("                        C_CLEAR: begin")
+    a("                            clear_color <= cmd_q[7:0];")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_CLR;")
+    a("                        end")
+    a("                        C_SETREG: if (!any_engaged) begin")
+    a("                            rsel <= cmd_q[6:0];")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= F_SETREG;")
+    a("                        end")
+    a("                        C_VERTS: begin")
+    a("                            vbase <= cmd_q[23:16];")
+    a("                            vcount <= cmd_q[15:0];")
+    a("                            vk <= 16'd0;")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= (cmd_q[15:0] == 16'd0) ? F_DEC : F_VWAIT;")
+    a("                        end")
+    a("                        C_TRIS: if (!vs_running) begin")
+    a("                            tbase <= cmd_q[23:16];")
+    a("                            tcount <= cmd_q[15:0];")
+    a("                            tk <= 16'd0;")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= (cmd_q[15:0] == 16'd0) ? F_DEC : F_TIDX;")
+    a("                        end")
+    a("                        C_SET_VS: begin")
+    a("                            vs_entry <= cmd_q[8:0];")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= F_DEC;")
+    a("                        end")
+    a("                        C_SET_SETUP: begin")
+    a("                            setup_entry <= cmd_q[8:0];")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= F_DEC;")
+    a("                        end")
+    a("                        C_STATE: if (barrier_full) begin")
+    a("                            ztest <= cmd_q[0];")
+    a("                            zwrite <= cmd_q[1];")
+    a("                            pc <= pc + 1'b1;")
+    a("                            st <= F_RD;")
+    a("                            ret <= F_DEC;")
+    a("                        end")
+    a("                        default: st <= F_END;")
+    a("                    endcase")
+    a("                end")
+    a("                F_SETREG: begin")
+    a(f"                    gp_ext_we <= {{{n}{{1'b1}}}};")
+    a("                    gp_ext_waddr <= rsel;")
+    a("                    gp_ext_wdata <= cmd_q;")
+    a("                    pc <= pc + 1'b1;")
+    a("                    st <= F_RD;")
+    a("                    ret <= F_DEC;")
+    a("                end")
+    a("                F_VWAIT: if (!engaged[vs_ptr]) begin")
+    a("                    h <= 3'd0;")
+    a("                    st <= F_VH;")
+    a("                end")
+    a("                F_VH: begin")
+    a("                    gp_ext_we[vs_ptr] <= 1'b1;")
+    a("                    gp_ext_waddr <= 7'd1 + {4'd0, h};")
+    a("                    gp_ext_wdata <= {{8{half[15]}}, half, 8'd0};")
+    a("                    h <= h + 3'd1;")
+    a("                    if (h[0]) begin")
+    a("                        pc <= pc + 1'b1;")
+    a("                        if (h == 3'd5) begin")
+    a("                            gp_start[vs_ptr] <= 1'b1;")
+    a("                            gp_entry <= vs_entry;")
+    a("                            mode_vs[vs_ptr] <= 1'b1;")
+    a("                            vslot[vs_ptr] <= slot_sum[VSB-1:0];")
+    a("                            st <= F_VNEXT;")
+    a("                        end else begin")
+    a("                            st <= F_RD;")
+    a("                            ret <= F_VH;")
+    a("                        end")
+    a("                    end")
+    a("                end")
+    a("                F_VNEXT: begin")
+    a(f"                    vs_ptr <= {nxt('vs_ptr')};")
+    a("                    vk <= vk + 16'd1;")
+    a("                    st <= F_RD;")
+    a("                    ret <= (vk + 16'd1 == vcount) ? F_DEC : F_VWAIT;")
+    a("                end")
+    a("                F_TIDX: begin")
+    a("                    tidx0 <= t0_sum[VSB-1:0];")
+    a("                    tidx1 <= t1_sum[VSB-1:0];")
+    a("                    tidx2 <= t2_sum[VSB-1:0];")
+    a("                    pc <= pc + 1'b1;")
+    a("                    st <= F_TWAIT;")
+    a("                end")
+    a("                F_TWAIT: if (!engaged[tri_ptr] && !finished[tri_ptr]) begin")
+    a("                    cc <= 5'd0;")
+    a("                    st <= F_TCOPY;")
+    a("                end")
+    a("                F_TCOPY: begin")
+    a("                    if (cc != 5'd0) begin")
+    a("                        gp_ext_we[tri_ptr] <= 1'b1;")
+    a("                        gp_ext_waddr <= 7'd7 + {2'd0, cc};")
+    a("                        gp_ext_wdata <= vram_q;")
+    a("                    end")
+    a("                    if (cc == 5'd24) begin")
+    a("                        gp_start[tri_ptr] <= 1'b1;")
+    a("                        gp_entry <= setup_entry;")
+    a("                        mode_vs[tri_ptr] <= 1'b0;")
+    a("                        st <= F_TNEXT;")
+    a("                    end")
+    a("                    cc <= cc + 5'd1;")
+    a("                end")
+    a("                F_TNEXT: begin")
+    a(f"                    tri_ptr <= {nxt('tri_ptr')};")
+    a("                    tk <= tk + 16'd1;")
+    a("                    st <= F_RD;")
+    a("                    ret <= (tk + 16'd1 == tcount) ? F_DEC : F_TIDX;")
+    a("                end")
+    a("                F_CLR: if (barrier_full) begin")
+    a("                    ras_clear <= 1'b1;")
+    a("                    st <= F_RD;")
+    a("                    ret <= F_DEC;")
+    a("                end")
+    a("                F_END: if (barrier_full && !ras_clear) st <= F_IDLE;")
+    a("                default: st <= F_IDLE;")
+    a("            endcase")
+    a("        end")
+    a("    end")
+    a("endmodule")
+    return "\n".join(L) + "\n"
+
+
+# =============================================================================
+# wgpu_lane.v -- one pixel lane
+# =============================================================================
+def _render_lane(cfg: GpuConfig) -> str:
+    f = cfg.features
+    attrs = lane_attributes(cfg)
+    aw = cfg.block_addr_bits
+    ports = []
+    for k, width in attrs:
+        ports.append(f"    input  wire [{width - 1}:0] bus_{_ATTR_NAMES[k]},")
+    if not f.gouraud:
+        ports.append("    input  wire [7:0]  flat_r,")
+        ports.append("    input  wire [7:0]  flat_g,")
+        ports.append("    input  wire [7:0]  flat_b,")
+    regs = "\n".join(f"    reg [{w - 1}:0] acc_{_ATTR_NAMES[k]};" for k, w in attrs)
+    clr = "\n".join(f"            acc_{_ATTR_NAMES[k]} <= {w}'d0;" for k, w in attrs)
+    add = "\n".join(
+        f"            acc_{_ATTR_NAMES[k]} <= acc_{_ATTR_NAMES[k]} + bus_{_ATTR_NAMES[k]};" for k, w in attrs
+    )
+    e = EDGE_BITS - 1
+    body = [
+        f"    wire in_tri = ~acc_e0[{e}] & ~acc_e1[{e}] & ~acc_e2[{e}];",
+    ]
+    if f.gouraud:
+        top = COLOR_BITS - 1
+        for ch in "rgb":
+            body.append(
+                f"    wire [7:0] c8_{ch} = acc_{ch}[{top}] ? 8'd0 : (acc_{ch}[{COLOR_FRAC + 8}] ? 8'hFF : "
+                f"acc_{ch}[{COLOR_FRAC + 7}:{COLOR_FRAC}]);"
+            )
+    else:
+        for ch in "rgb":
+            body.append(f"    wire [7:0] c8_{ch} = flat_{ch};")
+    if f.dither:
+        body += [
+            "    wire [8:0] dr = {1'b0, c8_r} + (9'd2 * DITHER);",
+            "    wire [8:0] dg = {1'b0, c8_g} + (9'd2 * DITHER);",
+            "    wire [8:0] db = {1'b0, c8_b} + (9'd4 * DITHER);",
+            "    wire [2:0] q_r = dr[8] ? 3'd7 : dr[7:5];",
+            "    wire [2:0] q_g = dg[8] ? 3'd7 : dg[7:5];",
+            "    wire [1:0] q_b = db[8] ? 2'd3 : db[7:6];",
+        ]
+    else:
+        body += [
+            "    wire [2:0] q_r = c8_r[7:5];",
+            "    wire [2:0] q_g = c8_g[7:5];",
+            "    wire [1:0] q_b = c8_b[7:6];",
+        ]
+    body.append("    wire [7:0] color = {q_r, q_g, q_b};")
+    zt = DEPTH_BITS - 1
+    if f.depth_test:
+        body.append(
+            f"    wire [15:0] z16 = acc_z[{zt}] ? 16'd0 : acc_z[{DEPTH_FRAC + 15}:{DEPTH_FRAC}];"
+        )
+    s1 = [
+        "    reg s1_in;",
+        "    reg [7:0] s1_c;",
+        "    always @(posedge clk) begin",
+        "        s1_in <= s0_valid & in_tri;",
+        "        s1_c <= color;",
+    ]
+    if f.depth_test:
+        s1.insert(2, "    reg [15:0] s1_z;")
+        s1.append("        s1_z <= z16;")
+    s1.append("    end")
+    if f.depth_test:
+        zmem = f"""
+    // This lane's slice of the depth buffer (one word per block).
+    reg [15:0] zmem [0:{cfg.depth - 1}];
+    reg [15:0] zq;
+    integer zi;
+    initial begin
+        for (zi = 0; zi < {cfg.depth}; zi = zi + 1) zmem[zi] = 16'hFFFF;
+    end
+    always @(posedge clk) zq <= zmem[s0_addr];
+    wire pass = ~ztest | (s1_z < zq);
+    assign hit = s1_in & pass;
+    wire z_we = s1_clear | (hit & zwrite);
+    wire [15:0] z_wd = s1_clear ? 16'hFFFF : s1_z;
+    always @(posedge clk) begin
+        if (z_we) zmem[s1_addr] <= z_wd;
+    end"""
+    else:
+        zmem = "\n    assign hit = s1_in;"
+    return f"""`timescale 1ns/1ps
+`include "wgpu_defs.vh"
+
+// One pixel lane. All lanes step in lockstep on broadcast increments; a lane
+// only owns accumulators ({', '.join(_ATTR_NAMES[k] for k, _ in attrs)}),
+// the inside/depth test and its slice of the depth buffer. LANE_I/LANE_J
+// select its init enables; DITHER is its folded 4x4 Bayer threshold.
+module wgpu_lane #(
+    parameter integer LANE_I = 0,
+    parameter integer LANE_J = 0,
+    parameter integer DITHER = 0
+) (
+    input  wire        clk,
+    input  wire        clr,
+    input  wire        en_all,
+    input  wire [{cfg.lanes_x - 1}:0] xmask,
+    input  wire [{cfg.lanes_y - 1}:0] ymask,
+{chr(10).join(ports)}
+    input  wire        s0_valid,
+    input  wire [{aw - 1}:0] s0_addr,
+    input  wire [{aw - 1}:0] s1_addr,
+    input  wire        s1_clear,
+    input  wire [7:0]  clear_color,
+    input  wire        ztest,
+    input  wire        zwrite,
+    output wire        c_we,
+    output wire [7:0]  c_wdata,
+    output wire        tested,
+    output wire        hit
+);
+    wire en = en_all | xmask[LANE_I] | ymask[LANE_J];
+{regs}
+    always @(posedge clk) begin
+        if (clr) begin
+{clr}
+        end else if (en) begin
+{add}
+        end
+    end
+{chr(10).join(body)}
+{chr(10).join(s1)}
+{zmem}
+    assign tested = s1_in;
+    assign c_we = s1_clear | hit;
+    assign c_wdata = s1_clear ? clear_color : s1_c;
+endmodule
+"""
+
+
+# =============================================================================
+# wgpu_raster.v -- lockstep sequencer + lane array + colour buffer + readback
+# =============================================================================
+def _popcount_expr(signal: str, count: int, width: int) -> str:
+    return " + ".join(f"{{{{{width - 1}{{1'b0}}}}, {signal}[{i}]}}" for i in range(count))
+
+
+def _render_raster(cfg: GpuConfig) -> str:
+    f = cfg.features
+    attrs = lane_attributes(cfg)
+    aw = cfg.block_addr_bits
+    lw = cfg.lane_bits
+    bxb, byb = cfg.bx_bits, cfg.by_bits
+    n = cfg.lanes
+    nx, ny = cfg.lanes_x, cfg.lanes_y
+    cw = max(1, n.bit_length())
+    lines: list[str] = []
+    a = lines.append
+    a("`timescale 1ns/1ps")
+    a('`include "wgpu_defs.vh"')
+    a("")
+    a(f"// Raster array: {n} lanes ({nx}x{ny}) stepping in lockstep over the")
+    a("// triangle's lane-aligned block bounding box in serpentine order. Every")
+    a("// increment is computed once here and broadcast; lanes only add.")
+    a("module wgpu_raster (")
+    a("    input  wire        clk,")
+    a("    input  wire        rst_n,")
+    a("    input  wire        param_we,")
+    a("    input  wire [4:0]  param_idx,")
+    a("    input  wire [31:0] param_data,")
+    a("    input  wire        start,")
+    a("    input  wire        clear_start,")
+    a("    input  wire [7:0]  clear_color,")
+    a("    input  wire        ztest,")
+    a("    input  wire        zwrite,")
+    a("    output wire        busy,")
+    a("    output wire        trav_active,")
+    a(f"    output wire [{cw - 1}:0] tested_count,")
+    a(f"    output wire [{cw - 1}:0] hit_count,")
+    a("    input  wire        rb_clk,")
+    a(f"    input  wire [{aw + lw - 1}:0] rb_addr,")
+    a("    output reg  [7:0]  rb_data")
+    a(");")
+    a("    localparam [2:0] R_IDLE = 3'd0, R_CLR = 3'd1, R_LOAD = 3'd2, R_XI = 3'd3,")
+    a("                     R_YJ = 3'd4, R_TRAV = 3'd5, R_DRAIN = 3'd6, R_CLEAR = 3'd7;")
+    a("    localparam [2:0] B_ORG = 3'd0, B_DX = 3'd1, B_DY = 3'd2, B_DXN = 3'd3, B_NDXN = 3'd4, B_DYN = 3'd5;")
+    a("")
+    a("    // ---- parameters written by the setup program's OUT ports ----------")
+    for k, w in attrs:
+        nm = _ATTR_NAMES[k]
+        a(f"    reg [{w - 1}:0] org_{nm}, dx_{nm}, dy_{nm};")
+    if not f.gouraud:
+        a(f"    reg [{COLOR_BITS - 1}:0] org_r, org_g, org_b;")
+    a(f"    reg [{bxb - 1}:0] bx0, bx1;")
+    a(f"    reg [{byb - 1}:0] by0, by1;")
+    a("    always @(posedge clk or negedge rst_n) begin")
+    a("        if (!rst_n) begin")
+    for k, w in attrs:
+        nm = _ATTR_NAMES[k]
+        a(f"            org_{nm} <= {w}'d0; dx_{nm} <= {w}'d0; dy_{nm} <= {w}'d0;")
+    if not f.gouraud:
+        a(f"            org_r <= {COLOR_BITS}'d0; org_g <= {COLOR_BITS}'d0; org_b <= {COLOR_BITS}'d0;")
+    a(f"            bx0 <= {bxb}'d0; bx1 <= {bxb}'d0; by0 <= {byb}'d0; by1 <= {byb}'d0;")
+    a("        end else if (param_we) begin")
+    a("            case (param_idx)")
+    for k, w in attrs:
+        nm = _ATTR_NAMES[k]
+        a(f"                5'd{k}: org_{nm} <= param_data[{w - 1}:0];")
+        a(f"                5'd{7 + k}: dx_{nm} <= param_data[{w - 1}:0];")
+        a(f"                5'd{14 + k}: dy_{nm} <= param_data[{w - 1}:0];")
+    if not f.gouraud:
+        for k, ch in ((4, "r"), (5, "g"), (6, "b")):
+            a(f"                5'd{k}: org_{ch} <= param_data[{COLOR_BITS - 1}:0];")
+    a(f"                5'd{PARAM_BX0}: bx0 <= param_data[{bxb - 1}:0];")
+    a(f"                5'd{PARAM_BY0}: by0 <= param_data[{byb - 1}:0];")
+    a(f"                5'd{PARAM_BX1}: bx1 <= param_data[{bxb - 1}:0];")
+    a(f"                5'd{PARAM_BY1}: by1 <= param_data[{byb - 1}:0];")
+    a("                default: ;")
+    a("            endcase")
+    a("        end")
+    a("    end")
+    a("")
+    a("    // ---- sequencer ------------------------------------------------------")
+    a("    reg [2:0] st;")
+    a("    reg [5:0] k;")
+    a(f"    reg [{bxb - 1}:0] bx;")
+    a(f"    reg [{byb - 1}:0] by;")
+    a("    reg dir;")
+    a(f"    reg [{aw - 1}:0] caddr;")
+    a("    reg dcnt;")
+    a("    wire row_end = dir ? (bx == bx1) : (bx == bx0);")
+    a("    wire last = row_end & (by == by1);")
+    a("    wire l_clr = (st == R_CLR);")
+    a("    wire en_all = (st == R_LOAD) | ((st == R_TRAV) & ~last);")
+    a("    reg [2:0] bsel;")
+    a("    always @(*) begin")
+    a("        case (st)")
+    a("            R_LOAD: bsel = B_ORG;")
+    a("            R_XI: bsel = B_DX;")
+    a("            R_YJ: bsel = B_DY;")
+    a("            default: bsel = row_end ? B_DYN : (dir ? B_DXN : B_NDXN);")
+    a("        endcase")
+    a("    end")
+    a(f"    wire [{nx - 1}:0] xmask;")
+    a(f"    wire [{ny - 1}:0] ymask;")
+    for i in range(nx):
+        a(f"    assign xmask[{i}] = (st == R_XI) && (k <= 6'd{i});")
+    for j in range(ny):
+        a(f"    assign ymask[{j}] = (st == R_YJ) && (k <= 6'd{j});")
+    a("    wire s0_valid = (st == R_TRAV);")
+    a(f"    wire [{aw - 1}:0] s0_addr = {{by, bx}};")
+    a(f"    reg [{aw - 1}:0] s1_addr;")
+    a("    reg s1_clear;")
+    a("    assign busy = (st != R_IDLE);")
+    a("    assign trav_active = s0_valid;")
+    after_load = "R_XI" if nx > 1 else ("R_YJ" if ny > 1 else "R_TRAV")
+    after_xi = "R_YJ" if ny > 1 else "R_TRAV"
+    a("    always @(posedge clk or negedge rst_n) begin")
+    a("        if (!rst_n) begin")
+    a(f"            st <= R_IDLE; k <= 6'd0; bx <= {bxb}'d0; by <= {byb}'d0; dir <= 1'b1;")
+    a(f"            caddr <= {aw}'d0; dcnt <= 1'b0; s1_addr <= {aw}'d0; s1_clear <= 1'b0;")
+    a("        end else begin")
+    a("            s1_addr <= (st == R_CLEAR) ? caddr : s0_addr;")
+    a("            s1_clear <= (st == R_CLEAR);")
+    a("            case (st)")
+    a("                R_IDLE: begin")
+    a("                    if (start) begin")
+    a("                        st <= R_CLR; bx <= bx0; by <= by0; dir <= 1'b1;")
+    a("                    end else if (clear_start) begin")
+    a(f"                        st <= R_CLEAR; caddr <= {aw}'d0;")
+    a("                    end")
+    a("                end")
+    a("                R_CLR: st <= R_LOAD;")
+    a(f"                R_LOAD: begin st <= {after_load}; k <= 6'd1; end")
+    a(f"                R_XI: if (k == 6'd{nx - 1}) begin st <= {after_xi}; k <= 6'd1; end else k <= k + 6'd1;")
+    a(f"                R_YJ: if (k == 6'd{ny - 1}) st <= R_TRAV; else k <= k + 6'd1;")
+    a("                R_TRAV: begin")
+    a("                    if (last) begin st <= R_DRAIN; dcnt <= 1'b0; end")
+    a(f"                    else if (row_end) begin by <= by + {byb}'d1; dir <= ~dir; end")
+    a(f"                    else bx <= dir ? bx + {bxb}'d1 : bx - {bxb}'d1;")
+    a("                end")
+    a("                R_DRAIN: if (dcnt) st <= R_IDLE; else dcnt <= 1'b1;")
+    a(f"                R_CLEAR: if (caddr == {aw}'d{cfg.depth - 1}) begin st <= R_DRAIN; dcnt <= 1'b0; end")
+    a(f"                         else caddr <= caddr + {aw}'d1;")
+    a("                default: st <= R_IDLE;")
+    a("            endcase")
+    a("        end")
+    a("    end")
+    a("")
+    a("    // ---- broadcast increment buses (computed once for all lanes) -------")
+    for k, w in attrs:
+        nm = _ATTR_NAMES[k]
+        a(f"    wire [{w - 1}:0] dxn_{nm} = dx_{nm} << {cfg.log2_nx};")
+        a(f"    wire [{w - 1}:0] dyn_{nm} = dy_{nm} << {cfg.log2_ny};")
+        a(f"    reg  [{w - 1}:0] bus_{nm};")
+        a("    always @(*) begin")
+        a("        case (bsel)")
+        a(f"            B_ORG: bus_{nm} = org_{nm};")
+        a(f"            B_DX: bus_{nm} = dx_{nm};")
+        a(f"            B_DY: bus_{nm} = dy_{nm};")
+        a(f"            B_DXN: bus_{nm} = dxn_{nm};")
+        a(f"            B_NDXN: bus_{nm} = -dxn_{nm};")
+        a(f"            default: bus_{nm} = dyn_{nm};")
+        a("        endcase")
+        a("    end")
+    if not f.gouraud:
+        top = COLOR_BITS - 1
+        for ch in "rgb":
+            a(
+                f"    wire [7:0] flat_{ch} = org_{ch}[{top}] ? 8'd0 : (org_{ch}[{COLOR_FRAC + 8}] ? 8'hFF : "
+                f"org_{ch}[{COLOR_FRAC + 7}:{COLOR_FRAC}]);"
+            )
+    a("")
+    a("    // ---- lanes ------------------------------------------------------------")
+    a(f"    wire [{n - 1}:0] c_we;")
+    a(f"    wire [{8 * n - 1}:0] c_wdata;")
+    a(f"    wire [{n - 1}:0] tested;")
+    a(f"    wire [{n - 1}:0] hit;")
+    for lane in range(n):
+        i, j = lane % nx, lane // nx
+        dither = BAYER4[j & 3][i & 3] if f.dither else 0
+        conns = [
+            ".clk(clk)", ".clr(l_clr)", ".en_all(en_all)", ".xmask(xmask)", ".ymask(ymask)",
+        ]
+        conns += [f".bus_{_ATTR_NAMES[k]}(bus_{_ATTR_NAMES[k]})" for k, _ in attrs]
+        if not f.gouraud:
+            conns += [".flat_r(flat_r)", ".flat_g(flat_g)", ".flat_b(flat_b)"]
+        conns += [
+            ".s0_valid(s0_valid)", ".s0_addr(s0_addr)", ".s1_addr(s1_addr)", ".s1_clear(s1_clear)",
+            ".clear_color(clear_color)", ".ztest(ztest)", ".zwrite(zwrite)",
+            f".c_we(c_we[{lane}])", f".c_wdata(c_wdata[{8 * lane + 7}:{8 * lane}])",
+            f".tested(tested[{lane}])", f".hit(hit[{lane}])",
+        ]
+        a(f"    wgpu_lane #(.LANE_I({i}), .LANE_J({j}), .DITHER({dither})) lane_{lane} (")
+        a("        " + ",\n        ".join(conns))
+        a("    );")
+    a("")
+    a(f"    assign tested_count = {_popcount_expr('tested', n, cw)};")
+    a(f"    assign hit_count = {_popcount_expr('hit', n, cw)};")
+    a("")
+    a("    // ---- colour buffer: one RAM per lane pair, byte enable per lane ----")
+    a(f"    wire [{aw - 1}:0] rb_block = rb_addr[{aw + lw - 1}:{lw}];")
+    a(f"    reg  [{lw - 1}:0] rb_lane_q;")
+    a(f"    always @(posedge rb_clk) rb_lane_q <= rb_addr[{lw - 1}:0];")
+    pairs = n // 2
+    a(f"    wire [{16 * pairs - 1}:0] pair_q;")
+    for p in range(pairs):
+        a(f"    wgpu_ram_be #(.AW({aw})) cram_{p} (")
+        a(f"        .wclk(clk), .we(c_we[{2 * p}] | c_we[{2 * p + 1}]), .be({{c_we[{2 * p + 1}], c_we[{2 * p}]}}),")
+        a(f"        .waddr(s1_addr), .wdata(c_wdata[{16 * p + 15}:{16 * p}]),")
+        a(f"        .rclk(rb_clk), .raddr(rb_block), .q(pair_q[{16 * p + 15}:{16 * p}])")
+        a("    );")
+    a("    always @(*) begin")
+    a("        case (rb_lane_q)")
+    for lane in range(n):
+        a(f"            {lw}'d{lane}: rb_data = pair_q[{8 * lane + 7}:{8 * lane}];")
+    a("            default: rb_data = 8'd0;")
+    a("        endcase")
+    a("    end")
+    a("endmodule")
+    return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# wgpu_top.v -- MMIO register file, counters, instances
+# =============================================================================
+_TOP = """`timescale 1ns/1ps
+`include "wgpu_defs.vh"
+
+// WGPU top: MMIO register file + event counters around the command
+// processor, geometry processor and raster array. Bulk traffic (command
+// upload, framebuffer readback) uses the separate side-band ports, clocked
+// by the host link (JTAG TCK on the board).
+//
+// MMIO map (word addresses):
+//   0x00 CTRL    W  bit0 kick (ignored while busy), bit1 clear counters
+//   0x01 STATUS  R  bit0 busy, bit1 done (sticky until next kick)
+//   0x02 START   RW command-buffer start address of the next kick
+//   0x03 ID      R  0x57475055 ("WGPU")
+//   0x04 LANES   R  {lanes_y[15:0], lanes_x[15:0]}
+//   0x05 SIZE    R  {height[15:0], width[15:0]}
+//   0x06 FEATURE R  bit0 depth, bit1 gouraud, bit2 dither
+//   0x07 CMDWRDS R  command-buffer words
+//   0x08 CYCLES  R  clocks from the last kick to idle
+//   0x09 GPBUSY  R  clocks with at least one geometry core busy
+//   0x0A RSBUSY  R  raster-array busy clocks
+//   0x0B VERTS   R  vertices shaded
+//   0x0C TRIS    R  triangles set up
+//   0x0D CULLED  R  triangles culled by the setup program
+//   0x0E RASTER  R  triangles rasterized
+//   0x0F PIXTEST R  lane samples inside a triangle
+//   0x10 PIXWR   R  samples that passed the depth test and were written
+//   0x11 STEPS   R  lockstep traversal positions
+//   0x12 VERSION R  emitter/ABI version
+//   0x13 GPCORES R  number of geometry cores
+module wgpu_top (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        mmio_read,
+    input  wire        mmio_write,
+    input  wire [7:0]  mmio_address,
+    input  wire [31:0] mmio_writedata,
+    output reg  [31:0] mmio_readdata,
+    output reg         mmio_readdatavalid,
+    input  wire        cmd_wr_clk,
+    input  wire        cmd_wr_en,
+    input  wire [@@CAW1@@:0] cmd_wr_addr,
+    input  wire [31:0] cmd_wr_data,
+    input  wire        rb_clk,
+    input  wire [@@FBP1@@:0] rb_addr,
+    output wire [7:0]  rb_data,
+    output wire        status_busy,
+    output wire        status_done
+);
+    reg kick;
+    reg [@@CAW1@@:0] start_addr;
+    reg done_sticky;
+    reg clear_counters;
+    reg [31:0] c_cycles, c_gp, c_rs, c_verts, c_tris, c_cull, c_rast, c_pixt, c_pixw, c_steps;
+
+    wire front_busy;
+    wire [@@N1@@:0] gp_start, gp_busy, gp_done, gp_culled, gp_ext_we, gp_out_valid, gp_out_ready;
+    wire [8:0] gp_entry;
+    wire [6:0] gp_ext_waddr;
+    wire [31:0] gp_ext_wdata;
+    wire [@@N8@@:0] gp_out_port;
+    wire [@@N32@@:0] gp_out_data;
+    wire [@@VW1@@:0] ev_vert_n;
+    wire param_we;
+    wire [4:0] param_idx;
+    wire [31:0] param_data;
+    wire ras_start, ras_clear, ras_busy, ztest, zwrite, trav_active;
+    wire [7:0] clear_color;
+    wire [@@CW1@@:0] tested_count, hit_count;
+    wire ev_tri, ev_cull, ev_rast;
+
+    wgpu_front front_u (
+        .clk(clk), .rst_n(rst_n),
+        .cmd_wr_clk(cmd_wr_clk), .cmd_wr_en(cmd_wr_en), .cmd_wr_addr(cmd_wr_addr), .cmd_wr_data(cmd_wr_data),
+        .kick(kick), .start_addr(start_addr), .busy(front_busy),
+        .gp_start(gp_start), .gp_entry(gp_entry), .gp_busy(gp_busy), .gp_done(gp_done), .gp_culled(gp_culled),
+        .gp_ext_we(gp_ext_we), .gp_ext_waddr(gp_ext_waddr), .gp_ext_wdata(gp_ext_wdata),
+        .gp_out_valid(gp_out_valid), .gp_out_port(gp_out_port), .gp_out_data(gp_out_data), .gp_out_ready(gp_out_ready),
+        .param_we(param_we), .param_idx(param_idx), .param_data(param_data),
+        .ras_start(ras_start), .ras_clear(ras_clear), .clear_color(clear_color),
+        .ztest(ztest), .zwrite(zwrite), .ras_busy(ras_busy),
+        .ev_vert_n(ev_vert_n), .ev_tri(ev_tri), .ev_cull(ev_cull), .ev_rast(ev_rast)
+    );
+
+@@GP_INSTANCES@@
+
+    wgpu_raster raster_u (
+        .clk(clk), .rst_n(rst_n),
+        .param_we(param_we), .param_idx(param_idx), .param_data(param_data),
+        .start(ras_start), .clear_start(ras_clear), .clear_color(clear_color),
+        .ztest(ztest), .zwrite(zwrite), .busy(ras_busy), .trav_active(trav_active),
+        .tested_count(tested_count), .hit_count(hit_count),
+        .rb_clk(rb_clk), .rb_addr(rb_addr), .rb_data(rb_data)
+    );
+
+    assign status_busy = front_busy;
+    assign status_done = done_sticky;
+
+    reg busy_d;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            kick <= 1'b0;
+            start_addr <= {@@CAW@@{1'b0}};
+            done_sticky <= 1'b0;
+            clear_counters <= 1'b0;
+            busy_d <= 1'b0;
+            mmio_readdata <= 32'd0;
+            mmio_readdatavalid <= 1'b0;
+            c_cycles <= 32'd0; c_gp <= 32'd0; c_rs <= 32'd0; c_verts <= 32'd0; c_tris <= 32'd0;
+            c_cull <= 32'd0; c_rast <= 32'd0; c_pixt <= 32'd0; c_pixw <= 32'd0; c_steps <= 32'd0;
+        end else begin
+            kick <= 1'b0;
+            clear_counters <= 1'b0;
+            busy_d <= front_busy;
+            if (mmio_write) begin
+                case (mmio_address)
+                    8'h00: begin
+                        if (mmio_writedata[0] && !front_busy) begin
+                            kick <= 1'b1;
+                            done_sticky <= 1'b0;
+                        end
+                        clear_counters <= mmio_writedata[1];
+                    end
+                    8'h02: start_addr <= mmio_writedata[@@CAW1@@:0];
+                    default: ;
+                endcase
+            end
+            if (busy_d && !front_busy) done_sticky <= 1'b1;
+            if (clear_counters) begin
+                c_cycles <= 32'd0; c_gp <= 32'd0; c_rs <= 32'd0; c_verts <= 32'd0; c_tris <= 32'd0;
+                c_cull <= 32'd0; c_rast <= 32'd0; c_pixt <= 32'd0; c_pixw <= 32'd0; c_steps <= 32'd0;
+            end else begin
+                if (kick) c_cycles <= 32'd0;
+                else if (front_busy) c_cycles <= c_cycles + 32'd1;
+                if (|gp_busy) c_gp <= c_gp + 32'd1;
+                if (ras_busy) c_rs <= c_rs + 32'd1;
+                c_verts <= c_verts + {{@@VWPAD@@{1'b0}}, ev_vert_n};
+                if (ev_tri) c_tris <= c_tris + 32'd1;
+                if (ev_cull) c_cull <= c_cull + 32'd1;
+                if (ev_rast) c_rast <= c_rast + 32'd1;
+                c_pixt <= c_pixt + {{@@CWPAD@@{1'b0}}, tested_count};
+                c_pixw <= c_pixw + {{@@CWPAD@@{1'b0}}, hit_count};
+                if (trav_active) c_steps <= c_steps + 32'd1;
+            end
+            mmio_readdatavalid <= mmio_read;
+            if (mmio_read) begin
+                case (mmio_address)
+                    8'h01: mmio_readdata <= {30'd0, done_sticky, front_busy};
+                    8'h02: mmio_readdata <= {{@@CAWPAD@@{1'b0}}, start_addr};
+                    8'h03: mmio_readdata <= `WGPU_ID;
+                    8'h04: mmio_readdata <= {16'd@@NY@@, 16'd@@NX@@};
+                    8'h05: mmio_readdata <= {16'd@@H@@, 16'd@@W@@};
+                    8'h06: mmio_readdata <= 32'd@@FEAT@@;
+                    8'h07: mmio_readdata <= 32'd@@CMDW@@;
+                    8'h08: mmio_readdata <= c_cycles;
+                    8'h09: mmio_readdata <= c_gp;
+                    8'h0A: mmio_readdata <= c_rs;
+                    8'h0B: mmio_readdata <= c_verts;
+                    8'h0C: mmio_readdata <= c_tris;
+                    8'h0D: mmio_readdata <= c_cull;
+                    8'h0E: mmio_readdata <= c_rast;
+                    8'h0F: mmio_readdata <= c_pixt;
+                    8'h10: mmio_readdata <= c_pixw;
+                    8'h11: mmio_readdata <= c_steps;
+                    8'h12: mmio_readdata <= 32'd2;
+                    8'h13: mmio_readdata <= 32'd@@N@@;
+                    default: mmio_readdata <= 32'd0;
+                endcase
+            end
+        end
+    end
+endmodule
+"""
+
+
+def _render_top(cfg: GpuConfig) -> str:
+    cw = max(1, cfg.lanes.bit_length())
+    f = cfg.features
+    n = cfg.geometry_cores
+    vw = max(1, n.bit_length())
+    inst = []
+    for k in range(n):
+        inst.append(
+            f"""    wgpu_gp gp_{k} (
+        .clk(clk), .rst_n(rst_n),
+        .start(gp_start[{k}]), .entry(gp_entry), .busy(gp_busy[{k}]), .done_pulse(gp_done[{k}]), .culled(gp_culled[{k}]),
+        .ext_we(gp_ext_we[{k}]), .ext_waddr(gp_ext_waddr), .ext_wdata(gp_ext_wdata),
+        .out_valid(gp_out_valid[{k}]), .out_port(gp_out_port[{8 * k + 7}:{8 * k}]),
+        .out_data(gp_out_data[{32 * k + 31}:{32 * k}]), .out_ready(gp_out_ready[{k}])
+    );"""
+        )
+    return _fill(
+        _TOP,
+        N=n,
+        N1=n - 1,
+        N8=8 * n - 1,
+        N32=32 * n - 1,
+        VW1=vw - 1,
+        VWPAD=32 - vw,
+        GP_INSTANCES="\n".join(inst),
+        CAW1=cfg.cmd_addr_bits - 1,
+        CAW=cfg.cmd_addr_bits,
+        CAWPAD=32 - cfg.cmd_addr_bits,
+        FBP1=cfg.block_addr_bits + cfg.lane_bits - 1,
+        CW1=cw - 1,
+        CWPAD=32 - cw,
+        NX=cfg.lanes_x,
+        NY=cfg.lanes_y,
+        W=cfg.width,
+        H=cfg.height,
+        FEAT=int(f.depth_test) | (int(f.gouraud) << 1) | (int(f.dither) << 2),
+        CMDW=cfg.cmd_words,
+    )
+
+
+# =============================================================================
+# reports
+# =============================================================================
+def render_program_report(cfg: GpuConfig, image: ProgramImage) -> str:
+    report = {
+        "schema": "wgpu_program_v1",
+        "project": cfg.project,
+        "framebuffer": {"width": cfg.width, "height": cfg.height, "format": "rgb332"},
+        "lanes": {"x": cfg.lanes_x, "y": cfg.lanes_y, "total": cfg.lanes},
+        "features": {
+            "depth_test": cfg.features.depth_test,
+            "gouraud": cfg.features.gouraud,
+            "dither": cfg.features.dither,
+        },
+        "memory": {
+            "cmd_words": cfg.cmd_words,
+            "vertex_slots": cfg.vertex_slots,
+            "lane_words": cfg.depth,
+        },
+        "programs": list(cfg.programs),
+        "entries": image.entries,
+        "datapath_usage": image.usage(),
+        "register_abi": ABI,
+        "resources_estimate": estimate(cfg, image),
+        "readback_order": "byte index = block_addr * lanes + lane; lane = j * lanes_x + i",
+    }
+    return json.dumps(report, indent=2, sort_keys=True) + "\n"
+
+
+def emit_gpu_verilog(cfg: GpuConfig, image: ProgramImage, out_dir: str | Path) -> list[Path]:
+    project = VerilogProject(header=VerilogHeader.spdx(_SPDX_IDENTIFIER, _LICENSE_REF_TEXT))
+    project.add_verilog("wgpu_defs.vh", _render_defs(cfg, image))
+    project.add_verilog("wgpu_ram_be.v", _RAM_BE)
+    project.add_verilog("wgpu_gp.v", _render_gp(cfg, image))
+    project.add_verilog("wgpu_front.v", _render_front(cfg, image))
+    project.add_verilog("wgpu_lane.v", _render_lane(cfg))
+    project.add_verilog("wgpu_raster.v", _render_raster(cfg))
+    project.add_verilog("wgpu_top.v", _render_top(cfg))
+    project.add_file("wgpu_program.json", render_program_report(cfg, image))
+    project.add_file("wgpu_rom.hex", "".join(f"{w:08X}\n" for w in image.words()))
+    return project.emit(out_dir)
+
+
+RTL_FILES = (
+    "wgpu_ram_be.v",
+    "wgpu_gp.v",
+    "wgpu_front.v",
+    "wgpu_lane.v",
+    "wgpu_raster.v",
+    "wgpu_top.v",
+)

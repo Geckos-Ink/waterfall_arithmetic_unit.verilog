@@ -1,0 +1,67 @@
+WGPU (generated 3D rasterizer) -- live DE0-Nano run, 2026-12-03
+=================================================================
+
+Board        : Terasic DE0-Nano, Cyclone IV E EP4CE22F17C6, USB-Blaster + virtual JTAG
+Toolchain    : Quartus Prime Lite 25.1std, Icarus Verilog (clang64)
+Config       : src/python/configs/wgpu_de0_nano.json
+               128x128 RGB332 framebuffer + 16-bit depth, 32 pixel lanes (8x4),
+               4 geometry cores, Gouraud + depth test + 4x4 ordered dither,
+               programs vs_lit (MVP + Blinn-Phong per vertex) and setup
+GPU clock    : CLOCK_50 / 2 = 25 MHz (WGPU_BOARD_CLOCK_DIVIDE_LOG2=1)
+Host flow    : demo/de0-nano/gpu/host/run_wgpu.py -> wau_jtag_server.tcl (SHW/SHR bulk scans)
+Oracle       : waugen.gpu.model.GpuModel (bit-exact), framebuffer compared byte for byte,
+               plus every event counter (verts, tris, culled, rastered, pixels tested/written,
+               raster positions)
+
+Synthesis (Quartus fit, wgpu_jtag_top)
+--------------------------------------
+                       1 geometry core (bring-up)   4 geometry cores (final)
+Logic elements         13,522 / 22,320 (61 %)       17,625 / 22,320 (79 %)
+Registers              8,686                        9,313
+M9K blocks             60 / 66                      64 / 66
+Memory bits            482,304                      491,520
+9-bit multipliers      8                            32
+Setup slack @ 25 MHz   +14.841 ns (slow 85C)        +15.594 ns (slow 85C)
+Fmax (GPU_CLK)         39.75 MHz                    40.97 MHz
+Hold (fast 0C)         +0.149 ns                    +0.146 ns
+Resource model         wgpu_resource_model_v1: 13,494 LE   v2: 17,322 LE (-1.7 %)
+
+Per-module (1-core fit): pixel lane 254-297 LE (lane 0 cheapest: its dither
+constant is 0), raster sequencer 1,238 LE, geometry core 1,302 LE incl. the
+32x32 multiplier glue and the sequential divider.
+
+Live frames (4-core image) -- all bit-exact
+-------------------------------------------
+scene      kicks  GPU cycles  gp-busy  raster-busy  tris rastered/in  pixels written  host time
+triangle   1        1,248        721       792          1/1             3,800        0.11 s
+cube       1        4,510      4,127     1,080          6/12            4,968        0.11 s
+torus      4      112,065    111,068     5,073        218/480           7,424        0.18 s
+showcase   6      176,990    175,223     7,693        352/680          13,263        0.21 s
+Animation: showcase x12 + torus x12 rotating frames, 24/24 bit-exact.
+Total this session on the 4-core image: 28/28 frames bit-exact, counters equal to the model.
+
+Bring-up (1-core image, same day): triangle 1,631 / cube 8,866 / torus 198,733 /
+showcase 306,107 GPU cycles; 4 static + 16 animation frames, 20/20 bit-exact.
+
+Geometry-core scaling (same scenes, same pixels)
+------------------------------------------------
+scene      1 core     4 cores    speed-up
+cube        8,848      4,510      1.96x
+torus     198,008    112,065      1.77x
+showcase  305,041    176,990      1.72x
+(1-core numbers from the current generator in iverilog, wgpu_de0_nano_1core.json.)
+
+Observations
+------------
+* The pipeline is geometry-bound: the 32-lane raster array is busy only 3-5 % of
+  the frame. 800 Mpixel/s peak fill rate (32 px/clk at 25 MHz) is far above
+  what one or four 2-clock-per-instruction geometry cores can feed.
+* Scaling below 4x comes from barriers between objects (SETREG waits for every
+  core to drain because constants are broadcast) and from VERTS -> TRIS
+  dependencies inside each 64-vertex batch.
+* GPU time for the showcase frame is 7.1 ms (~141 fps of pure GPU work); the
+  0.21 s host time is dominated by JTAG round trips. Full 16 KiB framebuffer
+  readback = 16 bulk scans of 1 KiB, ~0.10 s.
+* M9K, not logic, is what stops further scaling: a fifth geometry core would
+  need 3 more blocks (ROM + two register-file copies); 64 lanes would need the
+  depth buffer packed two lanes per block.

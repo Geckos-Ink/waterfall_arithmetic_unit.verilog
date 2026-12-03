@@ -1,0 +1,14 @@
+{
+  "project": "wgpu_de0_nano_1core",
+  "device": {
+    "preset": "intel_de0_nano",
+    "logic_budget": 20000,
+    "m9k_budget": 66
+  },
+  "framebuffer": {"width": 128, "height": 128},
+  "lanes": {"x": 8, "y": 4},
+  "geometry": {"cores": 1},
+  "features": {"depth_test": true, "gouraud": true, "dither": true},
+  "memory": {"cmd_words": 1024, "vertex_slots": 128},
+  "programs": ["vs_lit", "vs_unlit", "setup"]
+}

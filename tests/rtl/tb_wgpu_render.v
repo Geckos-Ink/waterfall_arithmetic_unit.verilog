@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// See LICENSE at the repository root.
+//
+// Generic WGPU render testbench. Plays a sequence of command-buffer kicks
+// through the same side-band ports the board's JTAG bridge drives (command
+// upload and framebuffer readback on an asynchronous "tck" clock, control over
+// MMIO), then dumps the framebuffer in readback order and the MMIO counters.
+//
+//   +cmd=<file>   kick list: "<nkicks>" then per kick "<nwords>" + hex words
+//   +fb=<file>    output: one hex byte per line, readback order
+//   +timeout=<n>  per-kick clock budget (default 2_000_000)
+
+`timescale 1ns/1ps
+`include "wgpu_defs.vh"
+
+module tb_wgpu_render;
+    reg clk = 1'b0;
+    reg tck = 1'b0;
+    always #20 clk = ~clk;  // 25 MHz GPU clock, as on the board
+    always #7  tck = ~tck;  // unrelated host-link clock
+
+    reg rst_n = 1'b0;
+    reg mmio_read = 1'b0;
+    reg mmio_write = 1'b0;
+    reg [7:0] mmio_address = 8'd0;
+    reg [31:0] mmio_writedata = 32'd0;
+    wire [31:0] mmio_readdata;
+    wire mmio_readdatavalid;
+    reg cmd_wr_en = 1'b0;
+    reg [`WGPU_CMD_ADDR_BITS-1:0] cmd_wr_addr = 0;
+    reg [31:0] cmd_wr_data = 32'd0;
+    reg [`WGPU_FB_PTR_BITS-1:0] rb_addr = 0;
+    wire [7:0] rb_data;
+    wire status_busy, status_done;
+
+    wgpu_top dut (
+        .clk(clk), .rst_n(rst_n),
+        .mmio_read(mmio_read), .mmio_write(mmio_write), .mmio_address(mmio_address),
+        .mmio_writedata(mmio_writedata), .mmio_readdata(mmio_readdata),
+        .mmio_readdatavalid(mmio_readdatavalid),
+        .cmd_wr_clk(tck), .cmd_wr_en(cmd_wr_en), .cmd_wr_addr(cmd_wr_addr), .cmd_wr_data(cmd_wr_data),
+        .rb_clk(tck), .rb_addr(rb_addr), .rb_data(rb_data),
+        .status_busy(status_busy), .status_done(status_done)
+    );
+
+    task mmio_wr(input [7:0] a, input [31:0] d);
+        begin
+            @(posedge clk); #1;
+            mmio_write = 1'b1; mmio_address = a; mmio_writedata = d;
+            @(posedge clk); #1;
+            mmio_write = 1'b0;
+        end
+    endtask
+
+    task mmio_rd(input [7:0] a, output [31:0] d);
+        begin
+            @(posedge clk); #1;
+            mmio_read = 1'b1; mmio_address = a;
+            @(posedge clk); #1;
+            mmio_read = 1'b0;
+            if (!mmio_readdatavalid) begin
+                $display("FAIL: mmio_readdatavalid missing");
+                $fatal(1);
+            end
+            d = mmio_readdata;
+        end
+    endtask
+
+    integer fd, fo, nkicks, nwords, kk, ww, rc, timeout, waited, idx, total_px;
+    reg [31:0] word, st, id, v;
+    reg [1023:0] cmd_file, fb_file;
+
+    initial begin
+        if (!$value$plusargs("cmd=%s", cmd_file)) begin $display("FAIL: +cmd missing"); $fatal(1); end
+        if (!$value$plusargs("fb=%s", fb_file)) begin $display("FAIL: +fb missing"); $fatal(1); end
+        if (!$value$plusargs("timeout=%d", timeout)) timeout = 2000000;
+        repeat (4) @(posedge clk);
+        rst_n = 1'b1;
+        repeat (4) @(posedge clk);
+        mmio_rd(8'h03, id);
+        if (id !== 32'h57475055) begin $display("FAIL: bad WGPU id %h", id); $fatal(1); end
+
+        fd = $fopen(cmd_file, "r");
+        if (fd == 0) begin $display("FAIL: cannot open cmd file"); $fatal(1); end
+        rc = $fscanf(fd, "%d\n", nkicks);
+        for (kk = 0; kk < nkicks; kk = kk + 1) begin
+            rc = $fscanf(fd, "%d\n", nwords);
+            for (ww = 0; ww < nwords; ww = ww + 1) begin
+                rc = $fscanf(fd, "%h\n", word);
+                @(posedge tck); #1;
+                cmd_wr_en = 1'b1; cmd_wr_addr = ww; cmd_wr_data = word;
+            end
+            @(posedge tck); #1;
+            cmd_wr_en = 1'b0;
+            mmio_wr(8'h02, 32'd0);
+            mmio_wr(8'h00, 32'd1);
+            waited = 0;
+            st = 32'd0;
+            while (st[1] !== 1'b1) begin
+                mmio_rd(8'h01, st);
+                waited = waited + 2;
+                if (waited > timeout) begin
+                    $display("FAIL: kick %0d timed out after %0d clocks", kk, waited);
+                    $fatal(1);
+                end
+            end
+            mmio_rd(8'h08, v);
+            $display("WGPU_KICK %0d words=%0d cycles=%0d", kk, nwords, v);
+        end
+        $fclose(fd);
+
+        mmio_rd(8'h0B, v); $display("WGPU_COUNTER verts=%0d", v);
+        mmio_rd(8'h0C, v); $display("WGPU_COUNTER tris_in=%0d", v);
+        mmio_rd(8'h0D, v); $display("WGPU_COUNTER tris_culled=%0d", v);
+        mmio_rd(8'h0E, v); $display("WGPU_COUNTER tris_raster=%0d", v);
+        mmio_rd(8'h0F, v); $display("WGPU_COUNTER pix_tested=%0d", v);
+        mmio_rd(8'h10, v); $display("WGPU_COUNTER pix_written=%0d", v);
+        mmio_rd(8'h11, v); $display("WGPU_COUNTER raster_positions=%0d", v);
+        mmio_rd(8'h09, v); $display("WGPU_COUNTER gp_busy_cycles=%0d", v);
+        mmio_rd(8'h0A, v); $display("WGPU_COUNTER raster_busy_cycles=%0d", v);
+
+        fo = $fopen(fb_file, "w");
+        total_px = `WGPU_WIDTH * `WGPU_HEIGHT;
+        for (idx = 0; idx < total_px; idx = idx + 1) begin
+            @(posedge tck); #1;
+            rb_addr = idx;
+            @(posedge tck); #1;
+            $fwrite(fo, "%02h\n", rb_data);
+        end
+        $fclose(fo);
+        $display("PASS: tb_wgpu_render");
+        $finish;
+    end
+endmodule

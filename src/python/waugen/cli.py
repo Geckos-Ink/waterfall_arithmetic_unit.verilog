@@ -22,6 +22,7 @@ from .config import ConfigError, load_config
 from .cw_compiler import CWCompilerError, merge_cw_into_config, parse_cw_program, validate_cw_pragmas
 from .cw_lang import CWLangError, Interpreter, parse
 from .device_library import DEVICE_PRESETS
+from .gpu.cli import GPU_COMMANDS, add_gpu_subcommands, run_gpu_command
 from .operation_library import OPERATION_LIBRARY
 from .scheduler import build_schedule
 from .verilog_emit import emit_verilog
@@ -409,6 +410,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("list-devices", help="list built-in real device presets")
     sub.add_parser("list-operations", help="list built-in operation templates")
+
+    add_gpu_subcommands(sub)
 
     return parser
 
@@ -878,6 +881,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command in GPU_COMMANDS:
+            return run_gpu_command(args)
         if args.command == "generate":
             return _run_generate(args.config, args.out, args.summary)
         if args.command == "validate":

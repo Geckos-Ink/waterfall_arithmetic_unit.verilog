@@ -13,6 +13,23 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-12-03)
+
+WGPU: a generated 3D GPU, taken to silicon on the DE0-Nano the same day.
+
+- New generator package `src/python/waugen/gpu/` (config, ISA + assembler, built-in vertex/setup programs, bit-exact model, scene/command builder, RTL emitter, resource model, iverilog harness) and CLI `gpu-generate`/`gpu-render`/`gpu-sim`/`gpu-fit`.
+- Architecture: command processor → N fixed-point geometry cores (vertex shader: MVP, perspective divide, viewport, per-vertex Blinn-Phong; setup: culling, lane-aligned bbox, edge functions, plane gradients) → lockstep raster array of pixel lanes, each owning an interleaved colour/depth slice. Geometry-core ALU pruned to the opcodes, product shifts and shift amounts the programs use; lanes pruned by feature.
+- Board: streaming vJTAG bridge (bulk command upload / framebuffer readback), generic `SHW`/`SHR` bulk scans in the shared TCL server, `demo/de0-nano/gpu/`.
+- Measured: 1-core bring-up image 13,522 LE, 20/20 frames bit-exact; final 4 geometry cores + 32 lanes 17,625 LE / 64 M9K, timing met at 25 MHz (Fmax 41 MHz), 28/28 frames bit-exact, 1.72-1.96x faster than 1 core. Record: `benchmarks/de0_nano_wgpu_benchmark.txt`.
+- Two RTL bugs found by the 4-core parity check and fixed before silicon: parameter writes racing the raster start pulse, and the END barrier passing in a core's done cycle.
+
+Next steps for WGPU (not implemented):
+1. Raise geometry throughput: 1 instruction/clock geometry cores (bypassed pipeline), radix-4 divider, and relax the per-object SETREG barrier (double-buffered constant banks) -- the lane array is busy only 3-5 % of a frame.
+2. Free M9K to scale further: pack two lanes' depth per block (read-modify-write, the read port is already there), share one ROM between two cores via the M9K's second port; then 64 lanes or 5-6 geometry cores.
+3. Near-plane clipping in the setup path (currently culled), top-left fill rule, perspective-correct interpolation and a small per-lane texture tile.
+4. 50 MHz GPU clock (registered lane outputs; the current Fmax is 41 MHz) and the SDRAM as a framebuffer/texture tier.
+5. Live display output (VGA/LCD on the GPIO header) in addition to JTAG screenshots.
+
 ## Progress Update (2026-11-17)
 Implemented this cycle (board-closing slice, verified on the live DE0-Nano):
 

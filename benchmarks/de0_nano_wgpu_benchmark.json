@@ -1,0 +1,135 @@
+{
+  "schema": "wgpu_board_run_v1",
+  "board": {
+    "lanes_x": 8,
+    "lanes_y": 4,
+    "width": 128,
+    "height": 128,
+    "features": 7
+  },
+  "config": "src/python/configs/wgpu_de0_nano.json",
+  "results": [
+    {
+      "scene": "triangle",
+      "frame": 0,
+      "words": 113,
+      "kicks": 1,
+      "kick_cycles": [
+        1248
+      ],
+      "gpu_cycles": 1248,
+      "mismatched_bytes": 0,
+      "counters_match_model": true,
+      "counters": {
+        "cycles": 1248,
+        "gp_busy_cycles": 721,
+        "raster_busy_cycles": 792,
+        "verts": 3,
+        "tris_in": 1,
+        "tris_culled": 0,
+        "tris_raster": 1,
+        "pix_tested": 3800,
+        "pix_written": 3800,
+        "raster_positions": 264
+      },
+      "upload_s": 0.001,
+      "readback_s": 0.096,
+      "total_s": 0.11,
+      "pass": true
+    },
+    {
+      "scene": "cube",
+      "frame": 0,
+      "words": 187,
+      "kicks": 1,
+      "kick_cycles": [
+        4510
+      ],
+      "gpu_cycles": 4510,
+      "mismatched_bytes": 0,
+      "counters_match_model": true,
+      "counters": {
+        "cycles": 4510,
+        "gp_busy_cycles": 4127,
+        "raster_busy_cycles": 1080,
+        "verts": 24,
+        "tris_in": 12,
+        "tris_culled": 6,
+        "tris_raster": 6,
+        "pix_tested": 4968,
+        "pix_written": 4968,
+        "raster_positions": 482
+      },
+      "upload_s": 0.001,
+      "readback_s": 0.096,
+      "total_s": 0.11,
+      "pass": true
+    },
+    {
+      "scene": "torus",
+      "frame": 0,
+      "words": 1525,
+      "kicks": 4,
+      "kick_cycles": [
+        26972,
+        45530,
+        24520,
+        15043
+      ],
+      "gpu_cycles": 112065,
+      "mismatched_bytes": 0,
+      "counters_match_model": true,
+      "counters": {
+        "cycles": 15043,
+        "gp_busy_cycles": 111068,
+        "raster_busy_cycles": 5073,
+        "verts": 308,
+        "tris_in": 480,
+        "tris_culled": 262,
+        "tris_raster": 218,
+        "pix_tested": 7430,
+        "pix_written": 7424,
+        "raster_positions": 1507
+      },
+      "upload_s": 0.007,
+      "readback_s": 0.098,
+      "total_s": 0.179,
+      "pass": true
+    },
+    {
+      "scene": "showcase",
+      "frame": 0,
+      "words": 2421,
+      "kicks": 6,
+      "kick_cycles": [
+        31418,
+        52287,
+        25594,
+        43690,
+        20090,
+        3911
+      ],
+      "gpu_cycles": 176990,
+      "mismatched_bytes": 0,
+      "counters_match_model": true,
+      "counters": {
+        "cycles": 3911,
+        "gp_busy_cycles": 175223,
+        "raster_busy_cycles": 7693,
+        "verts": 474,
+        "tris_in": 680,
+        "tris_culled": 328,
+        "tris_raster": 352,
+        "pix_tested": 13841,
+        "pix_written": 13263,
+        "raster_positions": 2251
+      },
+      "upload_s": 0.011,
+      "readback_s": 0.096,
+      "total_s": 0.21,
+      "pass": true
+    }
+  ],
+  "frames_passed": 4,
+  "frames_total": 4
+}

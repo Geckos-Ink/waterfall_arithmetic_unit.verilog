@@ -76,6 +76,7 @@ jobs:
             .build/iverilog/matrix_rtl/**
             .build/iverilog/wau_station_program_demo_rtl/**
             .build/iverilog/wau_station_program_overflow_demo_rtl/**
+            .build/iverilog/wgpu_de0_nano_cube/rtl/**
           if-no-files-found: warn
           retention-days: 14
 

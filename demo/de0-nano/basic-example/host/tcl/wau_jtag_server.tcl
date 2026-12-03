@@ -11,6 +11,11 @@
 #   R <addr>            -> shifts IR_READ_ADDR + IR_READ_DATA, returns "D <val>"
 #   OBS                 -> shifts IR_OBS, returns "D <aux_word>"
 #   RST                 -> shifts IR_RESET, returns "OK"
+#   SHW <ir> <nbits> <hex> -> generic bulk scan: select virtual IR <ir> and
+#                          shift <hex> (MSB-first hex, shifted LSB first) into
+#                          an <nbits>-bit DR, returns "OK"
+#   SHR <ir> <nbits>    -> generic bulk scan: select <ir>, shift <nbits> zero
+#                          bits, returns "H <hex>" (captured DR, MSB-first)
 #   PING                -> returns "PONG"
 #   QUIT                -> closes the connection
 #
@@ -160,6 +165,23 @@ proc do_reset {} {
     device_virtual_ir_shift -instance_index $instance_index -ir_value $IR_BYPASS -no_captured_ir_value
 }
 
+# Generic bulk scans (used by streaming bridges such as wgpu_vjtag_bridge.v).
+proc do_shift_write {ir nbits hex} {
+    global instance_index IR_BYPASS
+    device_virtual_ir_shift -instance_index $instance_index -ir_value $ir -no_captured_ir_value
+    device_virtual_dr_shift -instance_index $instance_index -length $nbits         -dr_value $hex -value_in_hex -no_captured_dr_value
+    device_virtual_ir_shift -instance_index $instance_index -ir_value $IR_BYPASS -no_captured_ir_value
+}
+
+proc do_shift_read {ir nbits} {
+    global instance_index IR_BYPASS
+    device_virtual_ir_shift -instance_index $instance_index -ir_value $ir -no_captured_ir_value
+    set zeros [string repeat 0 [expr {($nbits + 3) / 4}]]
+    set ret [device_virtual_dr_shift -instance_index $instance_index -length $nbits         -dr_value $zeros -value_in_hex]
+    device_virtual_ir_shift -instance_index $instance_index -ir_value $IR_BYPASS -no_captured_ir_value
+    return $ret
+}
+
 # ----- TCP server -----
 proc start_server {port} {
     set s [socket -server accept $port]
@@ -204,6 +226,14 @@ proc handle {sock} {
             "RST" {
                 do_reset
                 puts $sock "OK"
+            }
+            "SHW" {
+                do_shift_write [lindex $parts 1] [lindex $parts 2] [lindex $parts 3]
+                puts $sock "OK"
+            }
+            "SHR" {
+                set v [do_shift_read [lindex $parts 1] [lindex $parts 2]]
+                puts $sock "H $v"
             }
             "PING" { puts $sock "PONG" }
             "QUIT" { puts $sock "BYE"; close $sock; return }

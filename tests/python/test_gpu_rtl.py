@@ -1,0 +1,47 @@
+"""Generated WGPU RTL vs the bit-exact model, in Icarus Verilog."""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src" / "python"))
+
+from waugen.gpu import build_program_image, load_gpu_config  # noqa: E402
+from waugen.gpu.scene import build_scene_commands, demo_scene  # noqa: E402
+from waugen.gpu.sim import iverilog_available, simulate  # noqa: E402
+
+CONFIGS = {
+    "4core": ROOT / "src" / "python" / "configs" / "wgpu_de0_nano.json",
+    "1core": ROOT / "src" / "python" / "configs" / "wgpu_de0_nano_1core.json",
+}
+
+
+@unittest.skipUnless(iverilog_available(), "iverilog/vvp not installed")
+class GpuRtlParityTests(unittest.TestCase):
+    def _check(self, config_key: str, scene: str, *, through_jtag: bool = False) -> None:
+        cfg = load_gpu_config(CONFIGS[config_key])
+        image = build_program_image(cfg)
+        words = build_scene_commands(cfg, image, demo_scene(scene))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = simulate(cfg, image, words, tmp, through_jtag=through_jtag)
+        self.assertEqual(result.mismatches, 0, f"{config_key}/{scene}: framebuffer differs from model")
+        for name, value in result.model.counters.as_dict().items():
+            if name in result.counters:
+                self.assertEqual(result.counters[name], value, f"{config_key}/{scene}: counter {name}")
+
+    def test_cube_four_geometry_cores(self) -> None:
+        self._check("4core", "cube")
+
+    def test_cube_single_geometry_core(self) -> None:
+        self._check("1core", "cube")
+
+    def test_triangle_through_board_bridge(self) -> None:
+        # Bridge + vJTAG scan model: upload, kick, status and readback all go
+        # over the same virtual-JTAG protocol the DE0-Nano host uses.
+        self._check("4core", "triangle", through_jtag=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

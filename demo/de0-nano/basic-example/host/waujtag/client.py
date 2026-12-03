@@ -22,6 +22,8 @@ class TCLClient:
         > R <addr>                < D <value>
         > OBS                     < D <value>
         > RST                     < OK
+        > SHW <ir> <nbits> <hex>  < OK         (bulk DR scan in)
+        > SHR <ir> <nbits>        < H <hex>    (bulk DR scan out)
         > PING                    < PONG
         > QUIT                    < BYE
 
@@ -121,6 +123,20 @@ class TCLClient:
         if not resp.startswith("D "):
             raise TCLClientError(f"OBS returned {resp!r}")
         return int(resp[2:], 10)
+
+    def shift_write(self, ir: int, nbits: int, value: int) -> None:
+        """Bulk-scan ``value`` (LSB shifted first) into virtual IR ``ir``'s DR."""
+        digits = (nbits + 3) // 4
+        hexval = f"{value & ((1 << nbits) - 1):0{digits}X}"
+        if self.command(f"SHW {ir} {nbits} {hexval}") != "OK":
+            raise TCLClientError("SHW did not return OK")
+
+    def shift_read(self, ir: int, nbits: int) -> int:
+        """Bulk-scan ``nbits`` out of virtual IR ``ir``'s DR (first bit = LSB)."""
+        resp = self.command(f"SHR {ir} {nbits}")
+        if not resp.startswith("H "):
+            raise TCLClientError(f"SHR returned {resp!r}")
+        return int(resp[2:].strip(), 16)
 
 
 @contextmanager

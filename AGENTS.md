@@ -4,6 +4,8 @@ Fast-access operational reference for agents working in this repository.
 
 **What this is.** A Python-driven **generator toolchain** that turns a high-level kernel description (an arithmetic expression, a constrained pseudo-C snippet, or a `.cw` program) into a complete, synthesizable Verilog implementation of a *Waterfall Arithmetic Unit* — a 2D or layered-3D grid of small ALU cores connected by a packet-switched highway mesh, driven by a multi-issue coordinator and a memory-mapped host register file. It also emits the compiled program, the offline schedule, and a software reference model used as a correctness oracle.
 
+**Second generator: WGPU.** [`src/python/waugen/gpu/`](src/python/waugen/gpu) applies the same chain (config → assemble → emit, with a bit-exact model as oracle) to a small 3D GPU: fixed-point geometry cores running vertex-shader and triangle-setup microcode, feeding a lockstep array of pixel lanes that each own an interleaved slice of the colour/depth buffers. It shares no RTL with the WAU fabric. See [WGPU](#wgpu-generated-3d-gpu--shipped).
+
 **Maturity.** Working, silicon-verified foundation, not a final architecture. The generated design has been taken end-to-end onto a Terasic DE0-Nano (Intel Cyclone IV E EP4CE22F17C6) with bit-exact live scoreboard passes (see [Current Status](#current-status-and-known-gaps)).
 
 **What this is NOT:**
@@ -14,7 +16,7 @@ Fast-access operational reference for agents working in this repository.
 - **`veribuilder` is not part of WAU.** [`thirds/veribuilder/`](thirds/veribuilder) is a vendored, independently publishable library that must not know about WAU types.
 - **`cw_lang.py` is not the RTL compiler.** It is a host-side language front-end; `cw_compiler.py` is the RTL-lowering path. They are deliberately separate (see [Two `.cw` paths](#two-cw-paths-host-language-vs-rtl-lowering)).
 
-**Vocabulary (defined on first use):** **WAU** = Waterfall Arithmetic Unit. **Flow** = a DAG (or linear stage chain) of arithmetic nodes with one entry and one exit, identified by a `flow_id`. **Program** = a scheduling container grouping flows with priority/replica/load-balance policy. **Core** = one ALU + station at grid coordinate `(x, y, z)`. **Station** = the per-core dispatch/latency/cache wrapper. **Highway** = a router run carrying packets between cores; by default there is one per *line* of cores, each with its own coordinator hub. **Coordinator** = the flow orchestrator that dispatches stages and collects results. **`.cw`** = the repository's kernel language. **MMIO** = the memory-mapped host register file (`wau_host_mmio`).
+**Vocabulary (defined on first use):** **WGPU** = the generated 3D GPU; its **geometry core** runs microcode, its **pixel lane** owns one framebuffer slice, a **kick** is one command-buffer execution. **WAU** = Waterfall Arithmetic Unit. **Flow** = a DAG (or linear stage chain) of arithmetic nodes with one entry and one exit, identified by a `flow_id`. **Program** = a scheduling container grouping flows with priority/replica/load-balance policy. **Core** = one ALU + station at grid coordinate `(x, y, z)`. **Station** = the per-core dispatch/latency/cache wrapper. **Highway** = a router run carrying packets between cores; by default there is one per *line* of cores, each with its own coordinator hub. **Coordinator** = the flow orchestrator that dispatches stages and collects results. **`.cw`** = the repository's kernel language. **MMIO** = the memory-mapped host register file (`wau_host_mmio`).
 
 ---
 
@@ -110,6 +112,10 @@ Each contract names its enforcing code and its focused test. Exceptions are stat
 - **Live-board watchdog is a fault.** A DE0-Nano watchdog expiry is a circuit/configuration failure: abort on the first timeout and emit diagnostics. **Never** continue and report timeout-limited throughput. Owned by [`run_cw_stress_benchmark.py`](demo/de0-nano/basic-example/host/programs/run_cw_stress_benchmark.py).
 - **SDRAM is inactive.** The board carries 32 MB external SDRAM, but the current wrapper holds it inactive. Do not count it as cache capacity until a controller/cache path exists.
 - **`.cw` canonical location.** All real `.cw` programs live under [`CWs/`](CWs).
+- **WGPU bit-exactness.** The generated WGPU RTL MUST produce a framebuffer byte-identical to `waugen.gpu.model.GpuModel` and identical timing-independent counters (`verts`, `tris_in`, `tris_culled`, `tris_raster`, `pix_tested`, `pix_written`, `raster_positions`) for every scene, on every geometry-core count. Any arithmetic change (lane widths, saturation, dither, traversal, ISA semantics) MUST change [`model.py`](src/python/waugen/gpu/model.py)/[`isa.py`](src/python/waugen/gpu/isa.py) and [`emit.py`](src/python/waugen/gpu/emit.py) in the same edit. Guarded by [`test_gpu_rtl.py`](tests/python/test_gpu_rtl.py), the `gpu-sim` loop in [`run_iverilog_tests.sh`](scripts/run_iverilog_tests.sh), and the pinned showcase hash in [`tests/python/data/wgpu_showcase.sha256`](tests/python/data/wgpu_showcase.sha256) (update it only for an intended image change, and say why).
+- **WGPU in-order retirement.** With N geometry cores, set-up triangles MUST reach the raster array in submission order (the `token` in `wgpu_front`), so pixels never depend on N. Only the token holder may write raster parameters, and only while the raster is idle **and** no `ras_start` is in flight (the raster samples parameters in the cycle after the pulse -- writing then corrupted the next triangle). A core is "engaged" from its start pulse **through its done pulse**: in the done cycle it is neither busy nor yet finished, and treating it as idle let the END barrier report completion while the last triangle was still rasterizing. Barriers: `TRIS` waits for running vertex shaders, `SETREG` for all cores idle (constants are broadcast), `CLEAR`/`STATE`/`END` for every triangle retired and the raster idle. Owned by `_render_front` in [`emit.py`](src/python/waugen/gpu/emit.py); guarded by `test_geometry_core_count_does_not_change_pixels` and the 4-core RTL parity tests.
+- **WGPU datapath pruning comes from the program image.** The geometry-core ALU implements exactly `ProgramImage.usage()` (opcodes, MUL/MAD product shifts, SHRI/SHLI amounts); a program using anything else must be assembled into the image before emission. Lane accumulators follow `features`. Guarded by `test_pruning_follows_features`.
+- **WGPU host link.** The DE0-Nano bridge keeps the WAU MMIO IRs (`0x1`-`0x4`, `0xF`) unchanged and adds `0x5` CMD_ADDR, `0x6` CMD_DATA, `0x7` FB_ADDR, `0x8` FB_DATA; both streams run on TCK against TCK-clocked M9K ports and are only used while the GPU is idle. The TCL server's `SHW`/`SHR` bulk-scan commands are generic and additive. Guarded by `tb_wgpu_vjtag_stream.v` (real bridge + scan model) and the live board run.
 
 ---
 
@@ -368,7 +374,7 @@ Generic, WAU-agnostic Verilog project assembly. See the nested handbook at [`thi
 
 Generate + compile + simulate the whole RTL testbench set. Takes an optional config argument (default [`wau_de0_nano_demo.json`](src/python/configs/wau_de0_nano_demo.json)), writes RTL to `src/verilog/generated`, binaries to `.build/iverilog`.
 
-- **Key subparts:** `run_test <toplevel> <sources...>` — compiles with `iverilog -g2005-sv -I $RTL_DIR -s <name>` and runs `vvp`; `mesh_sources` / `top_sources` are the shared source sets; `run_suite` is the whole fabric suite. Runs, in order: `tb_wau_operation_alu`, `tb_wau_top_demo`, `tb_wau_coordinator_multiissue`, `tb_wau_highway_mesh`, `tb_wau_highway_contract`, `tb_wau_host_mmio`, then the topology-gated ones — `tb_wau_highway_lines` under `lines` RTL, `tb_wau_highway_mesh_3d` otherwise (vertical links exist only where one highway spans the grid), and `tb_wau_highway_chain`/`_3d` under `chain` RTL. It then **regenerates a further RTL tree per opt-in topology** from [`wau_chain_highway_demo.json`](src/python/configs/wau_chain_highway_demo.json) and [`wau_matrix_highway_demo.json`](src/python/configs/wau_matrix_highway_demo.json) and re-runs `run_suite` against each, so no topology ships unelaborated. A further loop (parallel arrays `STATION_PROGRAM_CONFIGS`/`STATION_PROGRAM_TESTBENCHES`, plain indexed bash arrays — **not** `declare -A`, to stay bash-3.2-compatible for a bare macOS/minimal-CI `env bash`) regenerates from each of the four `wau_station_program_*` configs and runs only that config's one dedicated testbench (not the whole `run_suite` — these configs' flows/values are purpose-built for one assertion each), so the fast-path table is never unelaborated either.
+- **Key subparts:** `run_test <toplevel> <sources...>` — compiles with `iverilog -g2005-sv -I $RTL_DIR -s <name>` and runs `vvp`; `mesh_sources` / `top_sources` are the shared source sets; `run_suite` is the whole fabric suite. Runs, in order: `tb_wau_operation_alu`, `tb_wau_top_demo`, `tb_wau_coordinator_multiissue`, `tb_wau_highway_mesh`, `tb_wau_highway_contract`, `tb_wau_host_mmio`, then the topology-gated ones — `tb_wau_highway_lines` under `lines` RTL, `tb_wau_highway_mesh_3d` otherwise (vertical links exist only where one highway spans the grid), and `tb_wau_highway_chain`/`_3d` under `chain` RTL. It then **regenerates a further RTL tree per opt-in topology** from [`wau_chain_highway_demo.json`](src/python/configs/wau_chain_highway_demo.json) and [`wau_matrix_highway_demo.json`](src/python/configs/wau_matrix_highway_demo.json) and re-runs `run_suite` against each, so no topology ships unelaborated. A further loop (parallel arrays `STATION_PROGRAM_CONFIGS`/`STATION_PROGRAM_TESTBENCHES`, plain indexed bash arrays — **not** `declare -A`, to stay bash-3.2-compatible for a bare macOS/minimal-CI `env bash`) regenerates from each of the four `wau_station_program_*` configs and runs only that config's one dedicated testbench (not the whole `run_suite` — these configs' flows/values are purpose-built for one assertion each), so the fast-path table is never unelaborated either. Last, it runs `waugen gpu-sim` (triangle and cube) for [`wgpu_de0_nano.json`](src/python/configs/wgpu_de0_nano.json) and its 1-core twin, plus the board-bridge parity test, failing on any framebuffer byte or counter difference.
 - **Common mistakes:** Adding a testbench that needs a new generated module without adding that module to the `run_test` source list — `iverilog` reports an unresolved instance rather than a missing file.
 
 ### [`scripts/run_cw_example_benchmark.sh`](scripts/run_cw_example_benchmark.sh)
@@ -481,6 +487,26 @@ Generic `quartus_stp`-hosted TCL line-protocol server (TCP 2540). Device-agnosti
 
 [`wau_de0_nano_basic.json`](demo/de0-nano/basic-example/host/config/wau_de0_nano_basic.json) (the 3-flow demo image) and [`wau_de0_nano_cw_stress_base.json`](demo/de0-nano/basic-example/host/config/wau_de0_nano_cw_stress_base.json) (**lean** `add/mul/max` board base — deliberately narrower than the simulator's `wau_cw_fit_base.json`, to save LEs).
 
+### [`src/python/waugen/gpu/`](src/python/waugen/gpu) — WGPU generator
+
+Self-contained second generator; imports `veribuilder` but nothing from the WAU compiler/scheduler.
+
+- [`config.py`](src/python/waugen/gpu/config.py) — `GpuConfig`/`GpuFeatures`, validation (power-of-two framebuffer and lane grid, dither needs lane grid multiples of 4, `geometry.cores` in `[1,8]`, `vertex_slots >= 32`).
+- [`isa.py`](src/python/waugen/gpu/isa.py) — 32-bit geometry-core ISA (`ADD SUB MUL MAD MIN MAX DIV ADDI ANDI SHRI SHLI OUT CULL END`), `assemble` (`.alias`, `.equ`, labels = entry points, safe constant expressions), `ProgramImage.usage()` (drives pruning), `GeometryProcessor` (bit-exact executor). `DIV` = `trunc((a<<16)/b)` saturated, `x/0 == 0`.
+- [`shaders.py`](src/python/waugen/gpu/shaders.py) — the register ABI (host constants r32-r79, vertex inputs r1-r6, three 8-field vertex records r8-r31, temporaries r80+), fixed-point formats, and the built-in `vs_lit`, `vs_unlit`, `setup` programs. Raster parameter ports: attribute `k` origin/x-step/y-step on `k`/`7+k`/`14+k`, bbox on 21-24.
+- [`model.py`](src/python/waugen/gpu/model.py) — the oracle: command processor, vertex RAM, lane arithmetic (`EDGE_BITS=30`, `DEPTH_BITS=29`, `COLOR_BITS=22`, wrap-around, saturation, Bayer dither), serpentine traversal, counters; `deinterleave` maps readback order to rows. Command opcodes: `END CLEAR SETREG VERTS TRIS SET_VS SET_SETUP STATE`.
+- [`scene.py`](src/python/waugen/gpu/scene.py) — matrices, meshes (torus, UV sphere, cube, plane), `CommandBuilder`, `build_scene_commands` (vertex-slot batching), `split_into_kicks` (END-terminated chunks that fit `cmd_words`), `demo_scene` (`triangle`, `cube`, `torus`, `showcase`).
+- [`emit.py`](src/python/waugen/gpu/emit.py) — RTL text only: `wgpu_defs.vh`, `wgpu_ram_be.v` (dual-clock byte-enable RAM; `altsyncram` under `WGPU_ALTSYNCRAM`, behavioural otherwise), `wgpu_gp.v`, `wgpu_front.v`, `wgpu_lane.v`, `wgpu_raster.v`, `wgpu_top.v`, `wgpu_program.json`, `wgpu_rom.hex`.
+- [`resources.py`](src/python/waugen/gpu/resources.py) — `wgpu_resource_model_v2` LE estimate (calibrated: 13,494 vs 13,522 and 17,322 vs 17,625 real) and exact M9K geometry; `fit_lanes` sweeps lane grids × geometry cores.
+- [`sim.py`](src/python/waugen/gpu/sim.py) — emits, runs `tb_wgpu_render` (or `tb_wgpu_vjtag_stream` with the board bridge) in iverilog and returns framebuffer + counters next to the model.
+- [`cli.py`](src/python/waugen/gpu/cli.py) — `gpu-generate`, `gpu-render`, `gpu-sim`, `gpu-fit`, registered from [`waugen/cli.py`](src/python/waugen/cli.py).
+- **Tests:** [`test_gpu_isa.py`](tests/python/test_gpu_isa.py), [`test_gpu_model.py`](tests/python/test_gpu_model.py), [`test_gpu_rtl.py`](tests/python/test_gpu_rtl.py).
+- **Common mistakes:** naming a Verilog signal `inside` (SystemVerilog keyword under `-g2005-sv`); letting the model and RTL widths drift; adding a lane feature without the matching model change; making `vertex_slots` smaller than a `VERTS` command (two cores would race on one slot).
+
+### [`demo/de0-nano/gpu/`](demo/de0-nano/gpu) — WGPU board project
+
+[`wgpu_jtag_top.v`](demo/de0-nano/gpu/quartus/rtl/wgpu_jtag_top.v) (board top, `WGPU_BOARD_CLOCK_DIVIDE_LOG2`, default 25 MHz), [`wgpu_vjtag_bridge.v`](demo/de0-nano/gpu/quartus/rtl/wgpu_vjtag_bridge.v) (MMIO + streaming IRs; reuses the basic-example `vJTAG.v`), the Quartus project/SDC, `scripts/{build,program,server}.ps1`, and [`host/run_wgpu.py`](demo/de0-nano/gpu/host/run_wgpu.py) (render → upload → kick → readback → compare; watchdog expiry aborts). `quartus/wgpu_rtl/` is generated. The server must be stopped before reprogramming (it holds the device lock).
+
 ### [`CWs/`](CWs) — canonical `.cw` programs
 
 Grouping rule: RTL-lowering kernels at the top level, host-language samples under `samples/`.
@@ -494,7 +520,7 @@ Grouping rule: RTL-lowering kernels at the top level, host-language samples unde
 
 ### [`benchmarks/`](benchmarks) — measured records
 
-Grouping rule by prefix. `example_pogram_*` = the CI-gated simulator benchmark for `example-program.cw` (`.txt` reference log plus `_latest/_best/_history.json` sidecars, `_tuning_latest.txt`, `_replay_latest.txt`, `_multirun_latest.txt`). `mesh_stress_*` = the ad-hoc stress kernel's own simulator log and sidecars. `de0_nano_*` = **live board records** ([`de0_nano_basic_benchmark.txt`](benchmarks/de0_nano_basic_benchmark.txt), [`de0_nano_iris_stats_benchmark.txt`](benchmarks/de0_nano_iris_stats_benchmark.txt), [`de0_nano_cw_stress_benchmark.txt`](benchmarks/de0_nano_cw_stress_benchmark.txt), [`de0_nano_mesh_stress_benchmark.txt`](benchmarks/de0_nano_mesh_stress_benchmark.txt) and their JSON sidecars) — historical run-time records that MUST NOT be rewritten, including the tracked failure telemetry [`de0_nano_cw_stress_2x4_timeout.json`](benchmarks/de0_nano_cw_stress_2x4_timeout.json).
+Grouping rule by prefix. `example_pogram_*` = the CI-gated simulator benchmark for `example-program.cw` (`.txt` reference log plus `_latest/_best/_history.json` sidecars, `_tuning_latest.txt`, `_replay_latest.txt`, `_multirun_latest.txt`). `mesh_stress_*` = the ad-hoc stress kernel's own simulator log and sidecars. `de0_nano_*` = **live board records** ([`de0_nano_wgpu_benchmark.txt`](benchmarks/de0_nano_wgpu_benchmark.txt) for WGPU, [`de0_nano_basic_benchmark.txt`](benchmarks/de0_nano_basic_benchmark.txt), [`de0_nano_iris_stats_benchmark.txt`](benchmarks/de0_nano_iris_stats_benchmark.txt), [`de0_nano_cw_stress_benchmark.txt`](benchmarks/de0_nano_cw_stress_benchmark.txt), [`de0_nano_mesh_stress_benchmark.txt`](benchmarks/de0_nano_mesh_stress_benchmark.txt) and their JSON sidecars) — historical run-time records that MUST NOT be rewritten, including the tracked failure telemetry [`de0_nano_cw_stress_2x4_timeout.json`](benchmarks/de0_nano_cw_stress_2x4_timeout.json).
 
 ### [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 
@@ -567,6 +593,13 @@ Untouched third-party/reference material: [`DE0_NANO_Base/`](base_reference_proj
 - **Flow and owners:** [`config.py`](src/python/waugen/config.py) (`HighwaySpec.contract_*`) → [`verilog_emit.py`](src/python/waugen/verilog_emit.py) (`_render_highway_contract`, `contract_rom_entries`, `_render_contract_rom`, the `_HIGHWAY_MESH_CONTRACT_BLOCK` admission gate, `_render_top`, `_render_host_mmio`) → `wau_highway_contract.v` + `obs_total_contract_*` + MMIO `0x18`-`0x1A`; surfaced in the viewer's highway scheme.
 - **Constraints:** Non-blocking when idle; exclusive when contracted; bounded by beats **and** lease; releases on a quiet holder; round-robin resumes after the holder. Data plane only. `admit` stays registered so no combinational path is added through the routers.
 - **Tests and gaps:** [`tb_wau_highway_contract.v`](tests/rtl/tb_wau_highway_contract.v) (slot cycling, pong, exclusivity, quiet-holder release, lease bound, no re-take), `ContractBusEmissionTests`/`ContractRomTests` in [`test_highway.py`](tests/python/test_highway.py), and the highway records in [`test_viewer_data_trace.py`](tests/python/test_viewer_data_trace.py). Gap: because the bus is non-blocking when idle, contracts fire only under genuine contention — on the small demo kernels most injections never need one, so the exclusivity path is exercised by the dedicated testbench rather than by the benchmark gate. No board measurement of its effect yet.
+
+### WGPU (generated 3D GPU) — Shipped
+
+- **Behavior:** Renders lit (per-vertex Blinn-Phong), Gouraud-shaded, depth-tested, ordered-dithered RGB332 scenes at 128x128 from host command streams; N geometry cores (vertex + setup microcode) feed a lockstep raster array of pixel lanes; framebuffer screenshots are streamed back over JTAG.
+- **Flow and owners:** [`waugen/gpu/config.py`](src/python/waugen/gpu/config.py) → `build_program_image` ([`isa.py`](src/python/waugen/gpu/isa.py) + [`shaders.py`](src/python/waugen/gpu/shaders.py)) → [`emit.py`](src/python/waugen/gpu/emit.py) → `wgpu_*`; host side [`scene.py`](src/python/waugen/gpu/scene.py) → bridge → `wgpu_top`; oracle [`model.py`](src/python/waugen/gpu/model.py).
+- **Constraints:** see the WGPU contracts above. Near-plane and guard-band (±512 px) crossings cull instead of clip; no texturing; inclusive fill rule.
+- **Tests and gaps:** the three `test_gpu_*` files, the `gpu-sim` loop in `run_iverilog_tests.sh`, and the live run in [`benchmarks/de0_nano_wgpu_benchmark.txt`](benchmarks/de0_nano_wgpu_benchmark.txt) (4 cores + 32 lanes, 17,625 LE, 28/28 frames bit-exact at 25 MHz). Gaps: geometry-bound (raster busy 3-5 %); M9K-bound scaling; no clipping/texturing; board flow not in CI.
 
 ### Layered 3D grid (`grid.z > 1`) — Experimental/scaffold
 
@@ -697,6 +730,7 @@ Untouched third-party/reference material: [`DE0_NANO_Base/`](base_reference_proj
 | `fit-config` | `_run_fit_config` | [`arch_search.py`](src/python/waugen/arch_search.py) (`run_fit_search`, `emit_fit_config`) |
 | `list-devices` | `_run_list_devices` | [`device_library.py`](src/python/waugen/device_library.py) |
 | `list-operations` | `_run_list_operations` | [`operation_library.py`](src/python/waugen/operation_library.py) |
+| `gpu-generate` / `gpu-render` / `gpu-sim` / `gpu-fit` | `run_gpu_command` in [`gpu/cli.py`](src/python/waugen/gpu/cli.py) | [`waugen/gpu/`](src/python/waugen/gpu) |
 
 Secondary CLI: `python3 -m waugen.benchmark_replay` → [`benchmark_replay.py`](src/python/waugen/benchmark_replay.py) (`main`).
 
@@ -815,6 +849,18 @@ PYTHONPATH=src/python python3 -m waugen fit-config --program-file CWs/stress/mes
 python3 scripts/find_best_wau_config.py CWs/stress/mesh_stress.cw
 ```
 
+### WGPU (3D GPU generator)
+
+```bash
+PYTHONPATH=src/python python3 -m waugen gpu-sim --config src/python/configs/wgpu_de0_nano.json --scene cube --out .build/cube_rtl.png
+```
+
+```bash
+PYTHONPATH=src/python python3 -m waugen gpu-fit --config src/python/configs/wgpu_de0_nano.json
+```
+
+Board (Windows + Quartus Lite + DE0-Nano): `demo/de0-nano/gpu/scripts/build.ps1`, `program.ps1`, `server.ps1`, then `python demo/de0-nano/gpu/host/run_wgpu.py --report <json>`.
+
 ### Visual debugging (needs PySide6; run from `tools/wau-pipelines-viewer/`)
 
 ```bash
@@ -906,6 +952,9 @@ Defaults to the ad-hoc [`CWs/stress/mesh_stress.cw`](CWs/stress/mesh_stress.cw);
 | Layered chain highway: chain per layer, all-pairs cross-layer reachability | [`tb_wau_highway_chain_3d.v`](tests/rtl/tb_wau_highway_chain_3d.v) |
 | Contract bus: slot cycling, pong, exclusivity, lease bound, quiet-holder release | [`tb_wau_highway_contract.v`](tests/rtl/tb_wau_highway_contract.v) |
 | MMIO register map, sticky `output_pending`, counter readback | [`tb_wau_host_mmio.v`](tests/rtl/tb_wau_host_mmio.v) |
+| WGPU ISA encoding, DIV semantics, assembler, usage-driven pruning | [`test_gpu_isa.py`](tests/python/test_gpu_isa.py) |
+| WGPU config validation, model behaviour, kick splitting, core-count invariance, golden image, emit pruning, resource fit | [`test_gpu_model.py`](tests/python/test_gpu_model.py) |
+| WGPU RTL vs model (4-core, 1-core, through the board bridge) | [`test_gpu_rtl.py`](tests/python/test_gpu_rtl.py) + [`tb_wgpu_render.v`](tests/rtl/tb_wgpu_render.v) + [`tb_wgpu_vjtag_stream.v`](tests/rtl/tb_wgpu_vjtag_stream.v) |
 | End-to-end value correctness under tuning | [`scripts/run_cw_example_benchmark.sh`](scripts/run_cw_example_benchmark.sh) (`scoreboard_pass_ratio == 1.0`) |
 
 **Known test gaps.** No automated coverage for: the PySide6 GUI rendering path (no PySide6 in CI); the PowerShell board scripts; the vJTAG bridge RTL and the `waujtag` host stack (exercised only by live board runs); `cw_reference` parity beyond the calibrated `add`/`mul`/`max` paths; synthesis-calibrated accuracy of the `arch_search` estimate models. No static typing or lint gate exists for the Python sources ([`ROADMAP.md`](ROADMAP.md) technical debt).
@@ -934,6 +983,7 @@ Defaults to the ad-hoc [`CWs/stress/mesh_stress.cw`](CWs/stress/mesh_stress.cw);
 - Multi-issue coordinator, explicit highway router fabric with backpressure (single-dimension chain by default, opt-in `matrix` mesh), the highway contracting bus, configurable FIFO/LRU station caches, full observability counters, and a stable MMIO register file.
 - Per-core fast-path table (`compiler.station_program`): a core hands a completed non-final stage's result directly to the next stage's core instead of round-tripping `wau_coordinator`, cutting interior-stage latency (measured 15 vs. 17 cycles on the two-flow demo) while staying byte-identical when disabled (the default). `device.enable_runtime_auto_adapt` now actually reaches RTL and defaults to off.
 - Per-core capability constraints applied structurally in the emitted ALU.
+- WGPU generated 3D GPU: 4 geometry cores + 32 pixel lanes in 17,625 LE on the DE0-Nano at 25 MHz, 28/28 framebuffer screenshots bit-exact against the model (2026-12-03).
 - Software reference model + value scoreboard as a hard correctness gate.
 - `arch-search` ranking and the `fit-config` simulator-driven fit finder with `profiled` per-core capability inference and `max_in_flight` co-sweep.
 - iverilog-driven pipelines viewer with ad-hoc circuit preparation and GIF/MP4 export.
