@@ -41,6 +41,7 @@ class GpuConfig:
     vertex_slots: int
     programs: tuple[str, ...]
     geometry_cores: int = 1
+    external_words: int = 0  # 0 = no external command memory (no STORE/CALL)
     div_bits: int = 4
     logic_budget: int = 20000
     m9k_budget: int = 66
@@ -140,6 +141,11 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
     mem = payload.get("memory", {})
     cmd_words = int(mem.get("cmd_words", 1024))
     vslots = int(mem.get("vertex_slots", 128))
+    ext_words = int(mem.get("external_words", 0))
+    if ext_words:
+        _log2(ext_words, "memory.external_words")
+        if not 1024 <= ext_words <= 1 << 23:
+            raise GpuConfigError("memory.external_words must be 0 or a power of two in [1024, 2**23]")
     _log2(cmd_words, "memory.cmd_words")
     _log2(vslots, "memory.vertex_slots")
     if not 64 <= cmd_words <= 16384:
@@ -173,6 +179,7 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
         features=features,
         cmd_words=cmd_words,
         vertex_slots=vslots,
+        external_words=ext_words,
         programs=programs,
         geometry_cores=gcores,
         div_bits=div_bits,

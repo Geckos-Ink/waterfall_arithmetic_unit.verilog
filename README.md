@@ -475,6 +475,7 @@ iverilog -g2005-sv -I src/verilog/generated -o /tmp/wau_sim \
 - `benchmarks/de0_nano_mesh_stress_benchmark.txt`: live DE0-Nano run of the ad-hoc `CWs/stress/mesh_stress.cw` kernel at 2x2 (`1032/1032` random + `520/520` MNIST, ~1.7x the example's per-case mesh traffic), with `*_random.json` / `*_mnist.json` sidecars
 - `src/python/configs/wgpu_de0_nano.json`: WGPU board config (128x128, 32 lanes, 4 geometry cores); `wgpu_de0_nano_1core.json` is its 1-core twin used for scaling comparison and RTL parity
 - `tests/rtl/tb_wgpu_render.v` / `tb_wgpu_vjtag_stream.v`: WGPU render testbench (side-band ports) and board-equivalent testbench (real bridge + virtual-JTAG scan model)
+- `benchmarks/de0_nano_wgpu_sdram_benchmark.txt`: resident geometry in the board SDRAM (STORE/CALL), bring-up finding, per-frame times, with `*_sdram_benchmark.json` / `*_sdram_carrot_man.json`
 - `benchmarks/de0_nano_wgpu_ring_benchmark.txt`: streaming command ring (one kick per frame), JTAG cost measurements and flow-control comparison, with `*_ring_benchmark.json` / `*_ring_carrot_man.json`
 - `benchmarks/de0_nano_wgpu_benchmark.txt`: live DE0-Nano WGPU run (fit, timing, per-scene cycles, 28/28 bit-exact frames) with `*_benchmark.json` / `*_animation.json` sidecars
 - `assets/wgpu/`: framebuffer screenshots captured from the board
@@ -1126,13 +1127,15 @@ Board flow: [`demo/de0-nano/gpu/README.md`](demo/de0-nano/gpu/README.md).
 | Showcase frame (680 tris) | 306,107 cycles | 176,990 cycles | **46,173 cycles (6.6x)** |
 | Torus frame (480 tris) | 198,733 cycles | 112,065 cycles | **30,604 cycles (6.5x)** |
 | carrot-man frame (2,088 tris) | — | — | 221,814 cycles (8.9 ms) |
-| Frames bit-exact on silicon | 20 / 20 | 28 / 28 | 21 / 21 (+13 / 13 on the ring image, 18,953 LE) |
+| Frames bit-exact on silicon | 20 / 20 | 28 / 28 | 21 / 21 (+13 / 13 ring image; +23 / 23 SDRAM image, 19,786 LE) |
 
 Cores in the current image: 4 geometry cores + 32 pixel lanes in 18,726 LEs. The geometry side is still the limit (raster array busy 8-17 % of a frame); further scaling is limited by M9K blocks, not logic. Readback of a full frame takes ~0.1 s over JTAG; a showcase frame is 1.8 ms of GPU work (~540 fps of pure GPU time).
 
 **Host link.** The command buffer is a 512-word ring fed over JTAG while the GPU runs: one kick per frame, and every data scan returns the ring's `{written, consumed}` counts as flow control (Gray-coded clock-domain crossing; an overrun is a sticky error). A carrot-man frame (14,451 command words) went from 31 kicks / 0.68 s to 1 kick / 0.44 s host time, with all GPU work hidden behind the ~1.3 Mbit/s JTAG transfer ([`de0_nano_wgpu_ring_benchmark.txt`](benchmarks/de0_nano_wgpu_ring_benchmark.txt)).
 
-**MMIO map (`wgpu_top`).** `0x00` CTRL (bit0 kick, bit1 clear counters, bit2 clear overflow), `0x01` STATUS (bit0 busy, bit1 done, bit2 ring overflow), `0x02` RDCOUNT, `0x03` ID `0x57475055`, `0x04` LANES, `0x05` SIZE, `0x06` FEATURE, `0x07` CMDWRDS, `0x08` CYCLES, `0x09` GPBUSY, `0x0A` RSBUSY, `0x0B` VERTS, `0x0C` TRIS, `0x0D` CULLED, `0x0E` RASTER, `0x0F` PIXTEST, `0x10` PIXWR, `0x11` STEPS, `0x12` VERSION, `0x13` GPCORES, `0x14` WRCOUNT, `0x15` STARVED.
+**Resident geometry in SDRAM.** `STORE` writes command words into the board's 32 MB SDRAM (through a small SDR SDRAM controller) and `CALL` replays a stored range, so meshes are uploaded once and a frame is only state, matrices and one `CALL` per object. carrot-man: 13,613 words stored once, then 237 words per frame; host frame time 0.44 s -> **0.105 s**, 16/16 frames bit-exact ([`de0_nano_wgpu_sdram_benchmark.txt`](benchmarks/de0_nano_wgpu_sdram_benchmark.txt)). The 0.08 s framebuffer readback is now most of the frame.
+
+**MMIO map (`wgpu_top`).** `0x00` CTRL (bit0 kick, bit1 clear counters, bit2 clear overflow), `0x01` STATUS (bit0 busy, bit1 done, bit2 ring overflow), `0x02` RDCOUNT, `0x03` ID `0x57475055`, `0x04` LANES, `0x05` SIZE, `0x06` FEATURE, `0x07` CMDWRDS, `0x08` CYCLES, `0x09` GPBUSY, `0x0A` RSBUSY, `0x0B` VERTS, `0x0C` TRIS, `0x0D` CULLED, `0x0E` RASTER, `0x0F` PIXTEST, `0x10` PIXWR, `0x11` STEPS, `0x12` VERSION, `0x13` GPCORES, `0x14` WRCOUNT, `0x15` STARVED, `0x16` MEMRD, `0x17` MEMWR, `0x18` EXTWRDS, `0x19` MEMTUNE, `0x1A` MEMLAST.
 
 **Limits (by design for now).** Triangles crossing the near plane or with a vertex beyond ±512 px are culled, not clipped; no texturing or perspective-correct interpolation; RGB332 output with ordered dither; shared edges use an inclusive fill rule (no top-left rule), resolved by the depth test. See [ROADMAP.md](ROADMAP.md).
 

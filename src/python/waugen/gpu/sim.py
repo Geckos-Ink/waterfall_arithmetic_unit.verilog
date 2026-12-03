@@ -26,6 +26,8 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 TESTBENCH = REPO_ROOT / "tests" / "rtl" / "tb_wgpu_render.v"
 JTAG_TESTBENCH = REPO_ROOT / "tests" / "rtl" / "tb_wgpu_vjtag_stream.v"
 BOARD_BRIDGE = REPO_ROOT / "demo" / "de0-nano" / "gpu" / "quartus" / "rtl" / "wgpu_vjtag_bridge.v"
+SDRAM_CTRL = REPO_ROOT / "demo" / "de0-nano" / "gpu" / "quartus" / "rtl" / "sdr_sdram_ctrl.v"
+SDRAM_MODEL = REPO_ROOT / "tests" / "rtl" / "sdram_model.v"
 
 
 @dataclass
@@ -71,6 +73,8 @@ def simulate(
     top = "tb_wgpu_vjtag_stream" if through_jtag else "tb_wgpu_render"
     vvp = work / f"{top}.vvp"
     sources = [str(rtl / name) for name in RTL_FILES]
+    if config.external_words:
+        sources += [str(SDRAM_CTRL), str(SDRAM_MODEL)]
     sources += [str(BOARD_BRIDGE), str(JTAG_TESTBENCH)] if through_jtag else [str(TESTBENCH)]
     comp = subprocess.run(
         ["iverilog", "-g2005-sv", "-I", str(rtl), "-s", top, "-o", str(vvp), *sources],

@@ -26,5 +26,18 @@ set_clock_groups -asynchronous \
     -group [get_clocks {altera_reserved_tck}] \
     -group [get_clocks {CLOCK_50 GPU_CLK}]
 
+# SDRAM (sdr_sdram_ctrl.v): DRAM_CLK = ~GPU_CLK, so commands and write data,
+# launched from fast output registers on the GPU rising edge, are sampled by
+# the SDRAM half a GPU period (20 ns at 25 MHz) later; read data (tAC <= 6 ns
+# after the SDRAM edge) is captured by a fast input register on the next GPU
+# rising edge: ~20 ns window minus DRAM_CLK pad delay, tAC and input pad delay
+# leaves roughly 5 ns of setup margin (hold margin is large). The pins are not
+# part of the static timing check at this clock rate -- the live board run is
+# the check, and sdr_sdram_ctrl's RD_OFFSET moves the capture edge if needed.
+# Faster GPU clocks need real output/input delays against a DRAM_CLK
+# generated clock (or a PLL-shifted SDRAM clock).
+set_false_path -to [get_ports {DRAM_*}]
+set_false_path -from [get_ports {DRAM_DQ[*]}]
+
 set_false_path -from [get_ports {KEY[*] SW[*]}] -to *
 set_false_path -from * -to [get_ports {LED[*]}]

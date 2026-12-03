@@ -82,6 +82,28 @@ class ModelTests(unittest.TestCase):
         b = _render(one, build_program_image(one), "showcase")
         self.assertEqual(bytes(a.color), bytes(b.color))
 
+    def test_resident_scene_matches_immediate(self) -> None:
+        from waugen.gpu.scene import build_resident_scene
+
+        immediate = _render(self.cfg, self.image, "showcase")
+        resident = build_resident_scene(self.cfg, self.image, demo_scene("showcase"))
+        model = GpuModel(self.cfg, self.image)
+        model.execute(resident.upload)
+        model.execute(resident.frame)
+        self.assertEqual(bytes(model.color), bytes(immediate.color))
+        self.assertEqual(model.counters, immediate.counters)
+        self.assertLess(len(resident.frame), len(resident.upload) // 4)
+        # STOREs fit one kick each, so the side-band bench can replay them
+        self.assertTrue(all(len(k) <= self.cfg.cmd_words for k in split_into_kicks(resident.upload, self.cfg.cmd_words)))
+
+    def test_nested_call_is_ignored(self) -> None:
+        from waugen.gpu.model import CMD_CALL, CMD_STORE
+
+        model = GpuModel(self.cfg, self.image)
+        inner = [(CMD_CALL << 24) | 1, 0]  # a CALL stored in memory
+        model.execute([(CMD_STORE << 24) | 2, 100, *inner, (CMD_CALL << 24) | 2, 100])
+        self.assertEqual(model.store[100] >> 24, CMD_CALL)
+
     def test_showcase_golden_hash(self) -> None:
         # Pins the reference image the board and RTL are compared against.
         model = _render(self.cfg, self.image, "showcase")

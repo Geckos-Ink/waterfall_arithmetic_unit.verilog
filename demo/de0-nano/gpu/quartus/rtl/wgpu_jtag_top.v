@@ -104,7 +104,37 @@ module wgpu_jtag_top (
         .fb_rd_data(fb_rd_data)
     );
 
+`ifdef WGPU_EXTERNAL_MEMORY
+    // External command memory on the on-board 32 MB SDRAM. DRAM_CLK is the
+    // inverted GPU clock: commands leave on the rising edge and the SDRAM
+    // samples them half a period later.
+    wire        mem_rd_req, mem_rd_ack, mem_rvalid, mem_wr_req, mem_wr_ack, sdram_ready;
+    wire [22:0] mem_rd_addr, mem_wr_addr;
+    wire [31:0] mem_rdata, mem_wr_data;
+    wire [15:0] sd_dq_out;
+    wire        sd_dq_oe;
+    wire [3:0]  mem_tune;
+    sdr_sdram_ctrl sdram_u (
+        .clk(gpu_clk), .rst_n(gpu_rst_n), .rd_offset_sel(mem_tune),
+        .rd_req(mem_rd_req), .rd_addr(mem_rd_addr), .rd_ack(mem_rd_ack),
+        .rvalid(mem_rvalid), .rdata(mem_rdata),
+        .wr_req(mem_wr_req), .wr_addr(mem_wr_addr), .wr_data(mem_wr_data), .wr_ack(mem_wr_ack),
+        .init_done(sdram_ready),
+        .sd_cke(DRAM_CKE), .sd_cs_n(DRAM_CS_N), .sd_ras_n(DRAM_RAS_N), .sd_cas_n(DRAM_CAS_N),
+        .sd_we_n(DRAM_WE_N), .sd_ba(DRAM_BA), .sd_addr(DRAM_ADDR), .sd_dqm(DRAM_DQM),
+        .sd_dq_out(sd_dq_out), .sd_dq_oe(sd_dq_oe), .sd_dq_in(DRAM_DQ)
+    );
+    assign DRAM_DQ  = sd_dq_oe ? sd_dq_out : 16'hzzzz;
+    assign DRAM_CLK = ~gpu_clk;
+`endif
+
     wgpu_top gpu_u (
+`ifdef WGPU_EXTERNAL_MEMORY
+        .mem_rd_req(mem_rd_req), .mem_rd_addr(mem_rd_addr), .mem_rd_ack(mem_rd_ack),
+        .mem_rvalid(mem_rvalid), .mem_rdata(mem_rdata),
+        .mem_wr_req(mem_wr_req), .mem_wr_addr(mem_wr_addr), .mem_wr_data(mem_wr_data), .mem_wr_ack(mem_wr_ack),
+        .mem_tune(mem_tune),
+`endif
         .clk(gpu_clk),
         .rst_n(gpu_rst_n),
         .mmio_read(mmio_read),
@@ -135,6 +165,7 @@ module wgpu_jtag_top (
 
     assign LED = {writes, heartbeat[23], jtag_busy, status_done, status_busy};
 
+`ifndef WGPU_EXTERNAL_MEMORY
     assign DRAM_ADDR  = 13'd0;
     assign DRAM_BA    = 2'd0;
     assign DRAM_CAS_N = 1'b1;
@@ -145,6 +176,7 @@ module wgpu_jtag_top (
     assign DRAM_DQM   = 2'b11;
     assign DRAM_RAS_N = 1'b1;
     assign DRAM_WE_N  = 1'b1;
+`endif
     assign EPCS_ASDO = 1'b0;
     assign EPCS_DCLK = 1'b0;
     assign EPCS_NCSO = 1'b1;

@@ -30,7 +30,7 @@ sys.path.insert(0, str(REPO / "demo" / "de0-nano" / "basic-example" / "host"))
 from waugen.gpu import build_program_image, load_gpu_config  # noqa: E402
 from waugen.gpu.image import diff_image, write_png, write_rgb332_png  # noqa: E402
 from waugen.gpu.model import GpuModel, deinterleave  # noqa: E402
-from waugen.gpu.scene import DEMO_SCENES, build_scene_commands, resolve_scene  # noqa: E402
+from waugen.gpu.scene import DEMO_SCENES, build_resident_scene, build_scene_commands, resolve_scene  # noqa: E402
 from waujtag.client import TCLClient  # noqa: E402
 
 IR_CMD_STAT, IR_CMD_DATA, IR_FB_ADDR, IR_FB_DATA = 5, 6, 7, 8
@@ -153,6 +153,11 @@ def main() -> int:
     ap.add_argument("--words-per-scan", type=int, default=256, help="command words per data scan (<= ring/2)")
     ap.add_argument("--bytes-per-scan", type=int, default=16384, help="framebuffer bytes per readback scan")
     ap.add_argument(
+        "--resident",
+        action="store_true",
+        help="store each scene's meshes once in the board SDRAM (STORE) and send only per-frame state + CALLs",
+    )
+    ap.add_argument(
         "--flow",
         choices=("poll", "exchange"),
         default="exchange",
@@ -175,9 +180,21 @@ def main() -> int:
         ident = board.check_identity(cfg)
         print(f"WGPU board: {ident}")
         for name, make_scene in scenes:
+            upload_words: list[int] = []
+            upload_s = 0.0
+            if args.resident:
+                upload_words = build_resident_scene(cfg, image, make_scene(0, args.frames)).upload
+                tu = time.perf_counter()
+                board.stream_frame(upload_words, cfg.cmd_words, args.watchdog)
+                upload_s = time.perf_counter() - tu
+                print(f"stored {name}: {len(upload_words)} words in external memory ({upload_s:.2f}s, once)")
             for frame in range(args.frames):
-                words = build_scene_commands(cfg, image, make_scene(frame, args.frames))
+                if args.resident:
+                    words = build_resident_scene(cfg, image, make_scene(frame, args.frames)).frame
+                else:
+                    words = build_scene_commands(cfg, image, make_scene(frame, args.frames))
                 model = GpuModel(cfg, image)
+                model.execute(upload_words)
                 model.execute(words)
                 board.clear_counters()
                 t0 = time.perf_counter()
@@ -203,6 +220,9 @@ def main() -> int:
                     "scene": name,
                     "frame": frame,
                     "words": len(words),
+                    "resident": args.resident,
+                    "upload_words": len(upload_words),
+                    "upload_s": round(upload_s, 3),
                     "kicks": 1,
                     "data_scans": stream["data_scans"],
                     "status_scans": stream["status_scans"],
@@ -240,6 +260,7 @@ def main() -> int:
     report = {
         "schema": "wgpu_board_run_v2",
         "flow_control": args.flow,
+        "resident": args.resident,
         "board": ident,
         "config": args.config.as_posix() if not args.config.is_absolute() else args.config.relative_to(REPO).as_posix(),
         "results": results,

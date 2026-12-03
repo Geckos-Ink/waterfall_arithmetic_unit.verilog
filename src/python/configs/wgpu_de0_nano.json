@@ -5,10 +5,29 @@
     "logic_budget": 20000,
     "m9k_budget": 66
   },
-  "framebuffer": {"width": 128, "height": 128},
-  "lanes": {"x": 8, "y": 4},
-  "geometry": {"cores": 4},
-  "features": {"depth_test": true, "gouraud": true, "dither": true},
-  "memory": {"cmd_words": 512, "vertex_slots": 64},
-  "programs": ["vs_lit", "setup"]
+  "framebuffer": {
+    "width": 128,
+    "height": 128
+  },
+  "lanes": {
+    "x": 8,
+    "y": 4
+  },
+  "geometry": {
+    "cores": 4
+  },
+  "features": {
+    "depth_test": true,
+    "gouraud": true,
+    "dither": true
+  },
+  "memory": {
+    "cmd_words": 512,
+    "vertex_slots": 64,
+    "external_words": 8388608
+  },
+  "programs": [
+    "vs_lit",
+    "setup"
+  ]
 }

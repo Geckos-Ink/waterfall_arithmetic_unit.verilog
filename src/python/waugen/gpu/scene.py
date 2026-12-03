@@ -16,12 +16,14 @@ import math
 from .config import GpuConfig
 from .isa import ProgramImage, s32
 from .model import (
+    CMD_CALL,
     CMD_CLEAR,
     CMD_END,
     CMD_SET_SETUP,
     CMD_SET_VS,
     CMD_SETREG,
     CMD_STATE,
+    CMD_STORE,
     CMD_TRIS,
     CMD_VERTS,
     command_length,
@@ -200,6 +202,9 @@ class CommandBuilder:
         self.config = config
         self.image = image
         self.words: list[int] = []
+        # Constant registers (r32 and up) are never written by the programs, so
+        # a SETREG repeating the value already set in this stream is dropped.
+        self._constants: dict[int, int] = {}
 
     def _op(self, op: int, low: int = 0) -> None:
         self.words.append(((op & 0xFF) << 24) | (low & 0xFFFFFF))
@@ -208,8 +213,14 @@ class CommandBuilder:
         self._op(CMD_CLEAR, rgb332 & 0xFF)
 
     def setreg(self, reg: int, value: int) -> None:
-        self._op(CMD_SETREG, reg & 0x7F)
-        self.words.append(value & 0xFFFFFFFF)
+        reg &= 0x7F
+        value &= 0xFFFFFFFF
+        if reg >= 32:
+            if self._constants.get(reg) == value:
+                return
+            self._constants[reg] = value
+        self._op(CMD_SETREG, reg)
+        self.words.append(value)
 
     def state(self, ztest: bool = True, zwrite: bool = True) -> None:
         self._op(CMD_STATE, (1 if ztest else 0) | (2 if zwrite else 0))
@@ -284,8 +295,44 @@ def _rot3(m: Mat4, v: Vec3) -> Vec3:
     )
 
 
-def build_scene_commands(config: GpuConfig, image: ProgramImage, scene: Scene) -> list[int]:
-    """Lower a scene into one command stream (ENDs only at the very end)."""
+def mesh_block_words(config: GpuConfig, image: ProgramImage, mesh: Mesh) -> list[int]:
+    """VERTS/TRIS commands for one mesh in model space (no state, no END).
+
+    Triangles are batched so each batch references at most ``vertex_slots``
+    vertices. The block depends only on the mesh, so it can be stored once in
+    external memory and replayed every frame with ``CALL``.
+    """
+    cb = CommandBuilder(config, image)
+    slots = config.vertex_slots
+    batch_map: dict[int, int] = {}
+    batch_tris: list[tuple[int, int, int]] = []
+
+    def flush() -> None:
+        if not batch_tris:
+            return
+        ordered = sorted(batch_map.items(), key=lambda kv: kv[1])
+        verts = []
+        for src, _ in ordered:
+            p, n = mesh.positions[src], mesh.normals[src]
+            verts.append((q8_8(p[0]), q8_8(p[1]), q8_8(p[2]), q8_8(n[0]), q8_8(n[1]), q8_8(n[2])))
+        cb.verts(0, verts)
+        cb.tris(0, list(batch_tris))
+        batch_map.clear()
+        batch_tris.clear()
+
+    for tri in mesh.triangles:
+        new = [v for v in dict.fromkeys(tri) if v not in batch_map]
+        if len(batch_map) + len(new) > slots:
+            flush()
+            new = list(dict.fromkeys(tri))
+        for v in new:
+            batch_map[v] = len(batch_map)
+        batch_tris.append(tuple(batch_map[v] for v in tri))
+    flush()
+    return cb.words
+
+
+def _frame_commands(config: GpuConfig, image: ProgramImage, scene: Scene, emit_mesh) -> list[int]:
     cb = CommandBuilder(config, image)
     cam = scene.camera
     view = look_at(cam.eye, cam.target)
@@ -301,7 +348,6 @@ def build_scene_commands(config: GpuConfig, image: ProgramImage, scene: Scene) -
         cb.setreg(ABI[reg], q16(value))
     cb.setreg(ABI["amb"], q16(scene.ambient))
     cb.clear(scene.background)
-    slots = config.vertex_slots
     current_vs = None
     for obj in scene.objects:
         mv = mat_mul(view, obj.model)
@@ -323,35 +369,63 @@ def build_scene_commands(config: GpuConfig, image: ProgramImage, scene: Scene) -
             cb.setreg(ABI[f"kd{ch}"], q16(value))
         for ch, value in zip("rgb", obj.material.specular):
             cb.setreg(ABI[f"ks{ch}"], q16(value))
-        # Batch triangles so that each batch references at most `slots` vertices.
-        mesh = obj.mesh
-        batch_map: dict[int, int] = {}
-        batch_tris: list[tuple[int, int, int]] = []
-
-        def flush() -> None:
-            if not batch_tris:
-                return
-            ordered = sorted(batch_map.items(), key=lambda kv: kv[1])
-            verts = []
-            for src, _ in ordered:
-                p, n = mesh.positions[src], mesh.normals[src]
-                verts.append((q8_8(p[0]), q8_8(p[1]), q8_8(p[2]), q8_8(n[0]), q8_8(n[1]), q8_8(n[2])))
-            cb.verts(0, verts)
-            cb.tris(0, list(batch_tris))
-            batch_map.clear()
-            batch_tris.clear()
-
-        for tri in mesh.triangles:
-            new = [v for v in dict.fromkeys(tri) if v not in batch_map]
-            if len(batch_map) + len(new) > slots:
-                flush()
-                new = list(dict.fromkeys(tri))
-            for v in new:
-                batch_map[v] = len(batch_map)
-            batch_tris.append(tuple(batch_map[v] for v in tri))
-        flush()
+        emit_mesh(cb, obj.mesh)
     cb.end()
     return cb.words
+
+
+def build_scene_commands(config: GpuConfig, image: ProgramImage, scene: Scene) -> list[int]:
+    """Lower a scene into one immediate-mode command stream (END only at the end)."""
+    return _frame_commands(
+        config, image, scene, lambda cb, mesh: cb.words.extend(mesh_block_words(config, image, mesh))
+    )
+
+
+@dataclass
+class ResidentScene:
+    """A scene split into a one-time upload and a small per-frame stream."""
+
+    upload: list[int]  # STORE commands (send once; contents persist on the GPU)
+    frame: list[int]  # per-frame state + one CALL per object
+    stored_words: int
+
+
+def build_resident_scene(
+    config: GpuConfig, image: ProgramImage, scene: Scene, *, base: int = 0, chunk_words: int | None = None
+) -> ResidentScene:
+    """Store every distinct mesh block in external memory; frames only CALL it.
+
+    ``frame`` renders exactly what :func:`build_scene_commands` renders once
+    ``upload`` has been executed. STOREs are split into chunks that fit a
+    kick (``cmd_words``) so the side-band testbench can replay them too.
+    """
+    if not config.external_words:
+        raise ValueError("resident scenes need memory.external_words > 0 (external command memory)")
+    chunk = chunk_words or max(16, config.cmd_words - 4)
+    upload: list[int] = []
+    placed: dict[int, tuple[int, int]] = {}
+    addr = base
+    for obj in scene.objects:
+        if id(obj.mesh) in placed:
+            continue
+        block = mesh_block_words(config, image, obj.mesh)
+        placed[id(obj.mesh)] = (addr, len(block))
+        for start in range(0, len(block), chunk):
+            part = block[start : start + chunk]
+            upload.append(((CMD_STORE & 0xFF) << 24) | len(part))
+            upload.append(addr + start)
+            upload.extend(part)
+        addr = (addr + len(block) + 3) & ~3  # keep blocks burst-aligned
+    if addr > config.external_words:
+        raise ValueError(f"scene needs {addr} external words; memory has {config.external_words}")
+    upload.append((CMD_END & 0xFF) << 24)
+
+    def emit_call(cb: CommandBuilder, mesh: Mesh) -> None:
+        at, count = placed[id(mesh)]
+        cb.words.append(((CMD_CALL & 0xFF) << 24) | count)
+        cb.words.append(at)
+
+    return ResidentScene(upload, _frame_commands(config, image, scene, emit_call), addr - base)
 
 
 def split_into_kicks(words: list[int], max_words: int) -> list[list[int]]:

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src" / "python"))
 
 from waugen.gpu import build_program_image, load_gpu_config  # noqa: E402
-from waugen.gpu.scene import build_scene_commands, demo_scene  # noqa: E402
+from waugen.gpu.scene import build_resident_scene, build_scene_commands, demo_scene  # noqa: E402
 from waugen.gpu.sim import iverilog_available, simulate  # noqa: E402
 
 CONFIGS = {
@@ -42,6 +42,20 @@ class GpuRtlParityTests(unittest.TestCase):
         # Bridge + vJTAG scan model: kick, streamed commands, status and
         # readback all go over the same virtual-JTAG protocol the host uses.
         self._check("4core", "triangle", through_jtag=True)
+
+    def test_resident_geometry_through_sdram(self) -> None:
+        # Meshes STOREd once into the SDRAM (board controller + protocol-checked
+        # SDRAM model), then two frames that only CALL them.
+        cfg = load_gpu_config(CONFIGS["4core"])
+        self.assertTrue(cfg.external_words)
+        image = build_program_image(cfg)
+        first = build_resident_scene(cfg, image, demo_scene("showcase", 0, 4))
+        later = build_resident_scene(cfg, image, demo_scene("showcase", 1, 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = simulate(cfg, image, first.upload + first.frame + later.frame, tmp)
+        self.assertEqual(result.mismatches, 0)
+        for name, value in result.model.counters.as_dict().items():
+            self.assertEqual(result.counters[name], value, name)
 
     def test_command_ring_backpressure(self) -> None:
         # A 64-word ring, a link 50x faster than the GPU and full-ring chunks:

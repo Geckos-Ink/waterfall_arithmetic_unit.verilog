@@ -1,0 +1,61 @@
+WGPU resident geometry in SDRAM -- live DE0-Nano run, 2026-12-03
+==================================================================
+
+Board        : Terasic DE0-Nano, Cyclone IV E EP4CE22F17C6, 32 MB SDRAM (IS42S16160B), USB-Blaster
+Toolchain    : Quartus Prime Lite 25.1std, Icarus Verilog (clang64)
+Config       : src/python/configs/wgpu_de0_nano.json (4 pipelined geometry cores, 32 lanes,
+               512-word command ring, memory.external_words = 8388608 = the whole SDRAM)
+GPU clock    : 25 MHz; DRAM_CLK = inverted GPU clock
+Host         : demo/de0-nano/gpu/host/run_wgpu.py --resident
+Oracle       : waugen.gpu.model.GpuModel (STORE/CALL modelled) -- framebuffer byte-exact + counters
+Previous run : benchmarks/de0_nano_wgpu_ring_benchmark.txt (whole scene streamed every frame)
+
+What changed
+------------
+* Commands STORE [count][addr] words... and CALL [count][addr]. STORE writes command words
+  into external memory; CALL executes a stored range in place (prefetched into a 256-word
+  M9K FIFO, 4-word bursts), then returns to the ring. Nested CALLs are ignored.
+* waugen.gpu.scene.build_resident_scene: every distinct mesh block (VERTS/TRIS in model space)
+  is stored once; a frame is state + matrices + materials + one CALL per object. Constant
+  SETREGs repeating an already-set value are dropped.
+* demo/de0-nano/gpu/quartus/rtl/sdr_sdram_ctrl.v: reusable SDR SDRAM controller (init, refresh,
+  burst-8 reads with auto-precharge, single-location writes), 317 LE.
+* tests/rtl/sdram_model.v: behavioural, protocol-checking SDRAM used by every RTL test.
+
+Bring-up finding
+----------------
+First board run: every word read back was wrong (nothing rendered). A MEMTUNE (MMIO 0x19)
+sweep of the controller's read-capture offset showed only offset 2 (= CL) returns all 8 test
+words; 3 returns the next beat. Root cause: the behavioural SDRAM drove CAS-latency data one
+clock late, and the controller's default (CL + 1) had been fitted to the model. Fixed both:
+the model now drives beat 0 tAC after edge READ+CL-1 like the datasheet, RD_OFFSET = CL.
+
+Synthesis
+---------
+Logic elements   19,786 / 22,320 (89 %)   (+833 vs the ring image: SDRAM controller 317,
+                                           CALL prefetcher/FIFO control, STORE path, MMIO)
+M9K              65 / 66   (+1: CALL prefetch FIFO)
+Setup slack      +15.510 ns @ 25 MHz (slow 85C), Fmax 40.8 MHz; hold +0.139 ns (fast 0C)
+SDRAM pins       fast I/O registers; false-pathed in the SDC (see the note there)
+
+Live frames -- 23/23 bit-exact on the final image
+-------------------------------------------------
+scene       stored once (words, s)   per-frame words   stream+render   readback   frame    before (ring)
+triangle        15 / 0.02 s               103             0.02 s         0.08 s    0.10 s      0.10 s
+cube            89 / 0.02 s               103             0.02 s         0.08 s    0.10 s      0.10 s
+torus        1,431 / 0.05 s               103             0.02 s         0.08 s    0.10 s      0.13 s
+showcase     2,149 / 0.06 s               241             0.02 s         0.08 s    0.10 s      0.15 s
+carrot-man  13,613 / 0.33 s               237             0.03 s         0.08 s    0.105 s     0.44 s
+carrot-man spin x16 (resident): 0.102-0.109 s per frame, 16/16 bit-exact
+immediate-mode regression on the same image: showcase + carrot-man bit-exact.
+(benchmarks/de0_nano_wgpu_sdram_benchmark.json, de0_nano_wgpu_sdram_carrot_man.json)
+
+carrot-man per-frame host time across this session: 0.68 s (31 kicks) -> 0.44 s (ring)
+-> 0.105 s (resident). Per-frame command data: 462 kbit -> 7.6 kbit.
+
+Observations
+------------
+* The GPU is visible again: a resident carrot-man frame is ~219 k busy cycles (8.8 ms) of a
+  335 k-cycle kick; JTAG no longer hides it.
+* The framebuffer readback (131 kbit, ~0.08 s) is now ~75 % of the host frame time.
+* CALL keeps the geometry cores fed: frame cycles equal immediate mode's.

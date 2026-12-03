@@ -26,6 +26,8 @@ CMD_TRIS = 0x04
 CMD_SET_VS = 0x05
 CMD_SET_SETUP = 0x06
 CMD_STATE = 0x07
+CMD_STORE = 0x08  # [op | count(24)] [word address] count words -> external memory
+CMD_CALL = 0x09  # [op | count(24)] [word address] -> execute count stored words
 
 # Lane accumulator formats.
 EDGE_BITS = 30
@@ -57,6 +59,10 @@ def command_length(words: list[int], index: int) -> int:
         return 1 + 3 * (word & 0xFFFF)
     if op == CMD_TRIS:
         return 1 + (word & 0xFFFF)
+    if op == CMD_STORE:
+        return 2 + (word & 0xFFFFFF)
+    if op == CMD_CALL:
+        return 2
     return 1
 
 
@@ -132,10 +138,15 @@ class GpuModel:
         self.ztest = True
         self.zwrite = True
         self._attrs = lane_attributes(cfg)
+        self.store: dict[int, int] = {}  # external command memory (word address -> word)
 
     # --- command processor ------------------------------------------------
-    def execute(self, words: list[int]) -> None:
-        """Run a command stream; intermediate ENDs are kick boundaries only."""
+    def execute(self, words: list[int], _in_call: bool = False) -> None:
+        """Run a command stream; intermediate ENDs are kick boundaries only.
+
+        ``STORE`` copies words to the external command memory; ``CALL`` runs a
+        stored range in place (a ``CALL`` inside a called range is ignored).
+        """
         cfg = self.config
         vmask = cfg.vertex_slots - 1
         i = 0
@@ -154,6 +165,15 @@ class GpuModel:
             elif op == CMD_STATE:
                 self.ztest = bool(word & 1)
                 self.zwrite = bool(word & 2)
+            elif op in (CMD_STORE, CMD_CALL) and cfg.external_words:
+                count = word & 0xFFFFFF
+                addr = words[i + 1] & (cfg.external_words - 1)
+                if op == CMD_STORE:
+                    for k in range(count):
+                        self.store[(addr + k) & (cfg.external_words - 1)] = words[i + 2 + k] & 0xFFFFFFFF
+                elif not _in_call:
+                    called = [self.store.get((addr + k) & (cfg.external_words - 1), 0) for k in range(count)]
+                    self.execute(called, _in_call=True)
             elif op == CMD_VERTS:
                 base = (word >> 16) & 0xFF
                 count = word & 0xFFFF

@@ -70,7 +70,42 @@ module tb_wgpu_vjtag_stream;
         .fb_rd_addr(fb_rd_addr), .fb_rd_data(fb_rd_data)
     );
 
+
+`ifdef WGPU_EXTERNAL_MEMORY
+    // External command memory: the board's SDR SDRAM controller in front of a
+    // behavioural SDRAM (protocol-checked), clocked by the inverted GPU clock.
+    wire        mem_rd_req, mem_rd_ack, mem_rvalid, mem_wr_req, mem_wr_ack, sd_init_done;
+    wire [22:0] mem_rd_addr, mem_wr_addr;
+    wire [31:0] mem_rdata, mem_wr_data;
+    wire [3:0]  mem_tune;
+    wire        sd_cke, sd_cs_n, sd_ras_n, sd_cas_n, sd_we_n, sd_dq_oe;
+    wire [1:0]  sd_ba, sd_dqm;
+    wire [12:0] sd_addr;
+    wire [15:0] sd_dq_out;
+    wire [15:0] sd_dq = sd_dq_oe ? sd_dq_out : 16'hzzzz;
+    sdr_sdram_ctrl #(.INIT_CYCLES(200)) sdram_ctrl_u (
+        .clk(clk), .rst_n(rst_n), .rd_offset_sel(mem_tune),
+        .rd_req(mem_rd_req), .rd_addr(mem_rd_addr), .rd_ack(mem_rd_ack),
+        .rvalid(mem_rvalid), .rdata(mem_rdata),
+        .wr_req(mem_wr_req), .wr_addr(mem_wr_addr), .wr_data(mem_wr_data), .wr_ack(mem_wr_ack),
+        .init_done(sd_init_done),
+        .sd_cke(sd_cke), .sd_cs_n(sd_cs_n), .sd_ras_n(sd_ras_n), .sd_cas_n(sd_cas_n), .sd_we_n(sd_we_n),
+        .sd_ba(sd_ba), .sd_addr(sd_addr), .sd_dqm(sd_dqm),
+        .sd_dq_out(sd_dq_out), .sd_dq_oe(sd_dq_oe), .sd_dq_in(sd_dq)
+    );
+    sdram_model sdram_u (
+        .clk(~clk), .cke(sd_cke), .cs_n(sd_cs_n), .ras_n(sd_ras_n), .cas_n(sd_cas_n), .we_n(sd_we_n),
+        .ba(sd_ba), .addr(sd_addr), .dqm(sd_dqm), .dq(sd_dq)
+    );
+`define WGPU_TB_MEM_CONN .mem_rd_req(mem_rd_req), .mem_rd_addr(mem_rd_addr), .mem_rd_ack(mem_rd_ack), \
+        .mem_rvalid(mem_rvalid), .mem_rdata(mem_rdata), .mem_wr_req(mem_wr_req), .mem_wr_addr(mem_wr_addr), \
+        .mem_wr_data(mem_wr_data), .mem_wr_ack(mem_wr_ack), .mem_tune(mem_tune),
+`else
+`define WGPU_TB_MEM_CONN
+`endif
+
     wgpu_top gpu_u (
+        `WGPU_TB_MEM_CONN
         .clk(clk), .rst_n(rst_n),
         .mmio_read(mmio_read), .mmio_write(mmio_write), .mmio_address(mmio_address),
         .mmio_writedata(mmio_writedata), .mmio_readdata(mmio_readdata),

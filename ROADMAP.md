@@ -13,6 +13,19 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-12-03, resident geometry in SDRAM)
+
+- New commands `STORE` / `CALL` and a generic external-memory port on `wgpu_top` (256-word CALL prefetch FIFO, 4-word bursts); board-side `sdr_sdram_ctrl.v` drives the DE0-Nano's 32 MB SDRAM; `tests/rtl/sdram_model.v` checks the protocol in every RTL test. `build_resident_scene` stores each mesh once; `run_wgpu.py --resident`.
+- Board (19,786 LE, 65/66 M9K, +15.5 ns at 25 MHz): 23/23 frames bit-exact. carrot-man frame 0.44 s -> 0.105 s (237 words per frame instead of 14,451); 16-frame spin bit-exact. Record: `benchmarks/de0_nano_wgpu_sdram_benchmark.txt`.
+- Bring-up: the behavioural SDRAM drove CAS data one clock late, so the first board image read garbage; an MMIO MEMTUNE sweep found the right capture offset (= CL) and the model was corrected.
+
+Left to do for the SDRAM path (not implemented):
+10. Static timing for the SDRAM pins: they are false-pathed today (~5 ns read-capture margin estimated at 25 MHz, confirmed only by the board run). Needs a DRAM_CLK generated clock with real output/input delays, or a PLL-shifted SDRAM clock -- required before raising the GPU clock.
+11. Self-calibrating read capture (write/read a known pattern at init and pick the offset) instead of a fixed RD_OFFSET + manual MEMTUNE.
+12. Residency management on the host: the SDRAM contents are lost/unknown after power-up and a soft reset re-initialises the controller; the host currently re-uploads per scene and never checks what is stored. A checksum/readback command or generation counter would let it skip uploads safely.
+13. The SDRAM as framebuffer / texture tier (larger resolutions, a texture unit) and burst writes for STORE; the M9K budget (65/66) is the hard limit for anything on-chip.
+14. Framebuffer readback is now ~75 % of host frame time (0.08 s): read only the changed region, or add a display output so screenshots are optional.
+
 ## Progress Update (2026-12-03, streaming command ring)
 
 - The WGPU command buffer is now a ring fed while the GPU runs: one kick per frame instead of one per 512 words. Gray-coded word counters cross TCK <-> GPU clock; every CMD_DATA scan returns `{written, consumed}` for flow control; overrun is a sticky error. TCL server: IR caching and `SHX` (scan in + captured out).

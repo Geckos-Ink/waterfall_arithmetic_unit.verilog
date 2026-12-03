@@ -9,6 +9,17 @@ set_global_assignment -name SEARCH_PATH rtl
 set_global_assignment -name SEARCH_PATH wgpu_rtl
 set_global_assignment -name VERILOG_FILE rtl/wgpu_jtag_top.v
 set_global_assignment -name VERILOG_FILE rtl/wgpu_vjtag_bridge.v
+set_global_assignment -name VERILOG_FILE rtl/sdr_sdram_ctrl.v
+# SDRAM I/O in the I/O-cell registers: fixed, short pin timing at any fit.
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DRAM_DQ[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_DQ[*]
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DRAM_DQ[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_ADDR[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_BA[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_CAS_N
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_RAS_N
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_WE_N
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_CS_N
 set_global_assignment -name VERILOG_FILE ../../basic-example/quartus/rtl/vJTAG.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_ram_be.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_gp.v
@@ -192,6 +203,9 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SDAT
 # wau_de0_nano_basic.sdc reads the same value from WAU_BOARD_CLOCK_DIVIDE_LOG2.
 
 set_global_assignment -name LAST_QUARTUS_VERSION "25.1std.0 Lite Edition"
+
+
+
 
 
 

@@ -67,6 +67,9 @@ These are the last-recorded results; rerunning the board flow may change them.
   streaming command ring it is 1 kick and about 0.44 s per frame (0.36 s
   streaming the 14,451 command words, 0.08 s readback), 8/8 frames bit-exact
   ([`de0_nano_wgpu_ring_benchmark.txt`](../../../../../benchmarks/de0_nano_wgpu_ring_benchmark.txt)).
+- With `--resident` the mesh (13,613 words) is stored once in the board SDRAM
+  and each frame sends 237 words: about 0.105 s per frame, 16/16 bit-exact
+  ([`de0_nano_wgpu_sdram_benchmark.txt`](../../../../../benchmarks/de0_nano_wgpu_sdram_benchmark.txt)).
 
 Records: [`benchmarks/de0_nano_wgpu_carrot_man_spin.json`](../../../../../benchmarks/de0_nano_wgpu_carrot_man_spin.json),
 [`benchmarks/de0_nano_wgpu_pipelined_benchmark.txt`](../../../../../benchmarks/de0_nano_wgpu_pipelined_benchmark.txt).
