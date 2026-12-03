@@ -1,0 +1,15 @@
+{
+  "name": "carrot-man",
+  "mesh": "assets/source/carrot_man.fbx",
+  "texture": "assets/textures/carrot_man_uv.png",
+  "fit_height": 2.2,
+  "yaw_deg": 300,
+  "spin_deg": 360,
+  "camera": {"eye": [0.0, 1.45, 3.3], "target": [0.0, 1.05, 0.0], "fov_deg": 45},
+  "light_dir": [0.5, 0.9, 0.7],
+  "ambient": 0.32,
+  "diffuse_gain": 0.8,
+  "specular": [70, 70, 60],
+  "background_rgb332": 47,
+  "ground": {"color": [90, 120, 80], "size": 4.0}
+}

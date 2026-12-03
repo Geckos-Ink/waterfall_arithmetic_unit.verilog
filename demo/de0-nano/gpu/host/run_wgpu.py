@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO / "demo" / "de0-nano" / "basic-example" / "host"))
 from waugen.gpu import build_program_image, load_gpu_config  # noqa: E402
 from waugen.gpu.image import diff_image, write_png, write_rgb332_png  # noqa: E402
 from waugen.gpu.model import GpuModel, deinterleave  # noqa: E402
-from waugen.gpu.scene import DEMO_SCENES, build_scene_commands, demo_scene, split_into_kicks  # noqa: E402
+from waugen.gpu.scene import DEMO_SCENES, build_scene_commands, resolve_scene, split_into_kicks  # noqa: E402
 from waujtag.client import TCLClient  # noqa: E402
 
 IR_CMD_ADDR, IR_CMD_DATA, IR_FB_ADDR, IR_FB_DATA = 5, 6, 7, 8
@@ -109,7 +109,11 @@ class WgpuBoard:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", type=Path, default=REPO / "src/python/configs/wgpu_de0_nano.json")
-    ap.add_argument("--scene", action="append", choices=DEMO_SCENES, help="repeatable; default: all")
+    ap.add_argument(
+        "--scene",
+        action="append",
+        help=f"repeatable; a demo scene {DEMO_SCENES} or a scenario.json / scenario directory; default: all demo scenes",
+    )
     ap.add_argument("--frames", type=int, default=1, help="animation frames per scene")
     ap.add_argument("--out-dir", type=Path, default=REPO / ".build/wgpu_board")
     ap.add_argument("--report", type=Path, help="JSON report path")
@@ -124,7 +128,7 @@ def main() -> int:
 
     cfg = load_gpu_config(args.config)
     image = build_program_image(cfg)
-    scenes = args.scene or list(DEMO_SCENES)
+    scenes = [resolve_scene(spec) for spec in (args.scene or list(DEMO_SCENES))]
     args.out_dir.mkdir(parents=True, exist_ok=True)
     results = []
     failures = 0
@@ -132,9 +136,9 @@ def main() -> int:
         board = WgpuBoard(client, args.words_per_scan, args.bytes_per_scan)
         ident = board.check_identity(cfg)
         print(f"WGPU board: {ident}")
-        for name in scenes:
+        for name, make_scene in scenes:
             for frame in range(args.frames):
-                words = build_scene_commands(cfg, image, demo_scene(name, frame, args.frames))
+                words = build_scene_commands(cfg, image, make_scene(frame, args.frames))
                 kicks = split_into_kicks(words, cfg.cmd_words)
                 model = GpuModel(cfg, image)
                 model.execute(words)
@@ -191,7 +195,7 @@ def main() -> int:
         except ImportError:
             print("Pillow not installed; skipping GIF")
         else:
-            for name in scenes:
+            for name, _ in scenes:
                 frames = [Image.open(args.out_dir / f"board_{name}_{f:02d}.png").convert("P") for f in range(args.frames)]
                 gif = args.out_dir / f"board_{name}.gif"
                 frames[0].save(gif, save_all=True, append_images=frames[1:], duration=120, loop=0)

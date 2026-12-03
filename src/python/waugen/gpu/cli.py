@@ -14,7 +14,7 @@ from .emit import emit_gpu_verilog
 from .image import diff_image, write_png, write_rgb332_png
 from .model import GpuModel, deinterleave
 from .resources import estimate, fit_lanes
-from .scene import DEMO_SCENES, build_scene_commands, demo_scene, split_into_kicks
+from .scene import DEMO_SCENES, build_scene_commands, resolve_scene, split_into_kicks
 
 GPU_COMMANDS = ("gpu-generate", "gpu-render", "gpu-sim", "gpu-fit")
 
@@ -26,7 +26,7 @@ def add_gpu_subcommands(sub) -> None:
 
     r = sub.add_parser("gpu-render", help="render a demo scene with the bit-exact WGPU reference model")
     r.add_argument("--config", type=Path, required=True)
-    r.add_argument("--scene", choices=DEMO_SCENES, default="showcase")
+    r.add_argument("--scene", default="showcase", help=f"demo scene {DEMO_SCENES} or a scenario.json / scenario directory")
     r.add_argument("--frame", type=int, default=0)
     r.add_argument("--frames", type=int, default=1)
     r.add_argument("--out", type=Path, required=True, help="PNG path")
@@ -35,7 +35,7 @@ def add_gpu_subcommands(sub) -> None:
 
     s = sub.add_parser("gpu-sim", help="run a demo scene through the generated RTL in iverilog and compare")
     s.add_argument("--config", type=Path, required=True)
-    s.add_argument("--scene", choices=DEMO_SCENES, default="cube")
+    s.add_argument("--scene", default="cube", help=f"demo scene {DEMO_SCENES} or a scenario.json / scenario directory")
     s.add_argument("--work", type=Path, default=Path(".build/wgpu_sim"))
     s.add_argument("--out", type=Path, help="PNG of the RTL framebuffer")
 
@@ -59,7 +59,7 @@ def run_gpu_command(args: argparse.Namespace) -> int:
         print(f"estimate: ~{est['logic_elements']['total']} LE, {est['m9k']['total']} M9K ({est['model']})")
         return 0
     if args.command == "gpu-render":
-        words = build_scene_commands(cfg, image, demo_scene(args.scene, args.frame, args.frames))
+        words = build_scene_commands(cfg, image, resolve_scene(args.scene)[1](args.frame, args.frames))
         model = GpuModel(cfg, image)
         model.execute(words)
         write_rgb332_png(args.out, model.framebuffer_rgb332(), args.upscale)
@@ -75,7 +75,7 @@ def run_gpu_command(args: argparse.Namespace) -> int:
     if args.command == "gpu-sim":
         from .sim import simulate
 
-        words = build_scene_commands(cfg, image, demo_scene(args.scene))
+        words = build_scene_commands(cfg, image, resolve_scene(args.scene)[1]())
         result = simulate(cfg, image, words, args.work)
         rtl_img = deinterleave(cfg, result.framebuffer)
         if args.out:

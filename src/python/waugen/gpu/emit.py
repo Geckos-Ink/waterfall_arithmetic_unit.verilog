@@ -172,11 +172,18 @@ endmodule
 _GP = """`timescale 1ns/1ps
 `include "wgpu_defs.vh"
 
-// Geometry processor: runs the vertex shader and the triangle-setup program
-// from one ROM. Two clocks per instruction (A: operand fetch, B: execute and
-// write back), so register reads always follow the previous write and no
-// forwarding is needed. Only the opcodes / shift amounts the generated
-// programs use are implemented: @@USAGE@@
+// Geometry core: runs the vertex shader and the triangle-setup program from
+// one ROM. Three-stage pipeline, one instruction per clock:
+//   F  ROM samples the fetch address
+//   D  instruction valid; both register-file copies are read
+//   E  execute + write back; the result is also kept in a forwarding
+//      register so the very next instruction (read in the same clock as this
+//      write) sees it.
+// E stalls the pipeline for DIV (radix-2^@@DIVB@@ divider, @@DIVCYC@@ clocks) and
+// for an OUT the receiver is not ready for; a stalled D re-reads E's
+// operands, so nothing is lost. END/CULL flush the two younger stages.
+// Only the opcodes / shift amounts the generated programs use exist:
+// @@USAGE@@
 module wgpu_gp (
     input  wire        clk,
     input  wire        rst_n,
@@ -193,17 +200,23 @@ module wgpu_gp (
     output wire [31:0] out_data,
     input  wire        out_ready
 );
-    localparam [2:0] S_IDLE = 3'd0, S_F = 3'd1, S_A = 3'd2, S_B = 3'd3, S_DIV = 3'd4, S_DW = 3'd5;
 @@OPCODES@@
-    reg [2:0]  st;
-    reg [@@PCW1@@:0]  pc;
-    reg [31:0] instr_q;
-    reg [31:0] ir;
-    reg [31:0] acc;
+    reg              running;
+    reg [@@PCW1@@:0] pc;
+    reg [@@PCW1@@:0] last_addr;
+    reg [31:0]       instr_q;
+    reg              d_valid;
+    reg [31:0]       ir;
+    reg              e_valid;
+    reg [31:0]       acc;
+    wire             stall;
 
-    // Program ROM (@@ROM_WORDS@@ words in use).
+    // Program ROM (@@ROM_WORDS@@ words in use). While stalled the ROM re-reads
+    // the address it already holds, so the D-stage instruction is kept.
+    wire [@@PCW1@@:0] rom_addr = stall ? last_addr : pc;
     always @(posedge clk) begin
-        case (pc)
+        last_addr <= rom_addr;
+        case (rom_addr)
 @@ROM@@
             default: instr_q <= 32'h00000000;
         endcase
@@ -217,8 +230,8 @@ module wgpu_gp (
     wire [11:0] imm = ir[11:0];
 
     // Register file: two copies so both operands are read in one clock.
-    wire [6:0] rf_ra = (st == S_A) ? instr_q[18:12] : fa;
-    wire [6:0] rf_rb = (st == S_A) ? instr_q[11:5] : fb;
+    wire [6:0] rf_ra = stall ? fa : instr_q[18:12];
+    wire [6:0] rf_rb = stall ? fb : instr_q[11:5];
     reg [31:0] rfa [0:127];
     reg [31:0] rfb [0:127];
     reg [31:0] qa;
@@ -241,8 +254,13 @@ module wgpu_gp (
         qa <= rfa[rf_ra];
         qb <= rfb[rf_rb];
     end
-    wire [31:0] va = (fa == 7'd0) ? 32'd0 : qa;
-    wire [31:0] vb = (fb == 7'd0) ? 32'd0 : qb;
+
+    // Forwarding of the previous E-stage write.
+    reg        fwd_valid;
+    reg [6:0]  fwd_reg;
+    reg [31:0] fwd_val;
+    wire [31:0] va = (fa == 7'd0) ? 32'd0 : ((fwd_valid && fwd_reg == fa) ? fwd_val : qa);
+    wire [31:0] vb = (fb == 7'd0) ? 32'd0 : ((fwd_valid && fwd_reg == fb) ? fwd_val : qb);
 @@MUL_BLOCK@@
 @@DIV_DECL@@
     reg [31:0] res;
@@ -256,82 +274,102 @@ module wgpu_gp (
         endcase
     end
 
+    wire e_out = e_valid && (op == OP_OUT);
+    assign stall = (e_out && !out_ready)@@DIV_STALL@@;
+    wire commit = e_valid && !stall;
+    wire w_en = commit && @@WRITE_EN@@;
+    wire [31:0] w_data = @@WRITE_DATA@@;
+    wire finish = commit && ((op == OP_END) || ((op == OP_CULL) && ($signed(va) <= 0)));
+
     always @(*) begin
-        rf_we = 1'b0;
+        rf_we = w_en;
         rf_wa = fd;
-        rf_wd = res;
-        if (st == S_IDLE) begin
+        rf_wd = w_data;
+        if (!running) begin
             rf_we = ext_we;
             rf_wa = ext_waddr;
             rf_wd = ext_wdata;
-        end else if (st == S_B) begin
-            rf_we = res_we;
-        end@@DIV_WRITE@@
+        end
     end
 
-    assign busy = (st != S_IDLE);
-    assign out_valid = (st == S_B) && (op == OP_OUT);
+    assign busy = running;
+    assign out_valid = e_out;
     assign out_port = imm[7:0];
     assign out_data = va;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            st <= S_IDLE;
+            running <= 1'b0;
             pc <= @@PCW@@'d0;
+            d_valid <= 1'b0;
+            e_valid <= 1'b0;
             ir <= 32'd0;
             acc <= 32'd0;
+            fwd_valid <= 1'b0;
+            fwd_reg <= 7'd0;
+            fwd_val <= 32'd0;
             done_pulse <= 1'b0;
             culled <= 1'b0;@@DIV_RESET@@
         end else begin
             done_pulse <= 1'b0;
-            case (st)
-                S_IDLE: if (start) begin
+            if (!running) begin
+                if (start) begin
+                    running <= 1'b1;
                     pc <= entry[@@PCW1@@:0];
-                    st <= S_F;
+                    d_valid <= 1'b0;
+                    e_valid <= 1'b0;
+                    fwd_valid <= 1'b0;
                 end
-                S_F: st <= S_A;
-                S_A: begin
+            end else begin
+                if (commit) begin
+                    fwd_valid <= w_en;
+                    fwd_reg <= fd;
+                    fwd_val <= w_data;@@ACC_UPDATE@@
+                end
+                if (finish) begin
+                    running <= 1'b0;
+                    done_pulse <= 1'b1;
+                    culled <= (op == OP_CULL);
+                    d_valid <= 1'b0;
+                    e_valid <= 1'b0;
+                end else if (!stall) begin
                     ir <= instr_q;
+                    e_valid <= d_valid;
+                    d_valid <= 1'b1;
                     pc <= pc + @@PCW@@'d1;
-                    st <= S_B;
-                end
-                S_B: begin@@ACC_UPDATE@@
-                    case (op)
-                        OP_END: begin
-                            st <= S_IDLE;
-                            done_pulse <= 1'b1;
-                            culled <= 1'b0;
-                        end
-                        OP_CULL: begin
-                            if ($signed(va) <= 0) begin
-                                st <= S_IDLE;
-                                done_pulse <= 1'b1;
-                                culled <= 1'b1;
-                            end else begin
-                                st <= S_A;
-                            end
-                        end
-                        OP_OUT: if (out_ready) st <= S_A;@@DIV_ISSUE@@
-                        default: st <= S_A;
-                    endcase
-                end@@DIV_STATES@@
-                default: st <= S_IDLE;
-            endcase
+                end@@DIV_SEQ@@
+            end
         end
     end
 endmodule
 """
 
-_DIV_DECL = """
-    // Sequential restoring divider for DIV: trunc((a << 16) / b), saturated.
+
+def _div_blocks(bits: int) -> dict[str, str]:
+    """Radix-2**bits restoring divider for DIV: trunc((a << 16) / b), saturated."""
+    cycles = 48 // bits
+    steps = []
+    prev_rem = "drem"
+    for k in range(bits):
+        steps.append(
+            f"    wire [32:0] dsh{k} = {{{prev_rem}[31:0], dq[{47 - k}]}};\n"
+            f"    wire [33:0] dsub{k} = {{1'b0, dsh{k}}} - {{2'b00, dvs}};\n"
+            f"    wire dqb{k} = ~dsub{k}[33];\n"
+            f"    wire [32:0] drm{k} = dqb{k} ? dsub{k}[32:0] : dsh{k};"
+        )
+        prev_rem = f"drm{k}"
+    qbits = ", ".join(f"dqb{k}" for k in range(bits))
+    decl = f"""
+    // Sequential restoring divider, {bits} quotient bit(s) per clock.
     reg [47:0] dq;
     reg [32:0] drem;
     reg [31:0] dvs;
     reg        dneg;
     reg        dzero;
     reg [5:0]  dcnt;
-    wire [32:0] dsh  = {drem[31:0], dq[47]};
-    wire [33:0] dsub = {1'b0, dsh} - {2'b00, dvs};
+    reg        div_busy;
+    reg        div_done;
+{chr(10).join(steps)}
     wire [31:0] abs_a = va[31] ? (~va + 32'd1) : va;
     wire [31:0] abs_b = vb[31] ? (~vb + 32'd1) : vb;
     wire q_ovf_pos = |dq[47:31];
@@ -339,45 +377,39 @@ _DIV_DECL = """
     wire [31:0] div_res = dzero ? 32'd0 :
         (dneg ? (q_ovf_neg ? 32'h80000000 : (~dq[31:0] + 32'd1))
               : (q_ovf_pos ? 32'h7FFFFFFF : dq[31:0]));
-"""
-
-_DIV_WRITE = """ else if (st == S_DW) begin
-            rf_we = 1'b1;
-            rf_wd = div_res;
-        end"""
-
-_DIV_RESET = """
+    wire e_div = e_valid && (op == OP_DIV);"""
+    seq = f"""
+                // DIV occupies E: load, iterate, then commit with div_done.
+                if (e_div && !div_busy && !div_done) begin
+                    dq <= {{abs_a, 16'd0}};
+                    drem <= 33'd0;
+                    dvs <= abs_b;
+                    dneg <= va[31] ^ vb[31];
+                    dzero <= (vb == 32'd0);
+                    dcnt <= 6'd{cycles - 1};
+                    div_busy <= 1'b1;
+                end else if (div_busy) begin
+                    dq <= {{dq[{47 - bits}:0], {qbits}}};
+                    drem <= {prev_rem};
+                    if (dcnt == 6'd0) begin
+                        div_busy <= 1'b0;
+                        div_done <= 1'b1;
+                    end else begin
+                        dcnt <= dcnt - 6'd1;
+                    end
+                end else if (commit && div_done) begin
+                    div_done <= 1'b0;
+                end"""
+    reset = """
             dq <= 48'd0;
             drem <= 33'd0;
             dvs <= 32'd0;
             dneg <= 1'b0;
             dzero <= 1'b0;
-            dcnt <= 6'd0;"""
-
-_DIV_ISSUE = """
-                        OP_DIV: begin
-                            dq <= {abs_a, 16'd0};
-                            drem <= 33'd0;
-                            dvs <= abs_b;
-                            dneg <= va[31] ^ vb[31];
-                            dzero <= (vb == 32'd0);
-                            dcnt <= 6'd47;
-                            st <= S_DIV;
-                        end"""
-
-_DIV_STATES = """
-                S_DIV: begin
-                    if (!dsub[33]) begin
-                        drem <= dsub[32:0];
-                        dq <= {dq[46:0], 1'b1};
-                    end else begin
-                        drem <= dsh;
-                        dq <= {dq[46:0], 1'b0};
-                    end
-                    if (dcnt == 6'd0) st <= S_DW;
-                    else dcnt <= dcnt - 6'd1;
-                end
-                S_DW: st <= S_A;"""
+            dcnt <= 6'd0;
+            div_busy <= 1'b0;
+            div_done <= 1'b0;"""
+    return {"decl": decl, "seq": seq, "reset": reset, "cycles": str(cycles)}
 
 
 def _shr_expr(k: int) -> str:
@@ -422,9 +454,7 @@ def _render_gp(cfg: GpuConfig, image: ProgramImage) -> str:
     has_mul = "MUL" in ops or "MAD" in ops
     mul_block = ""
     if has_mul:
-        arms = "\n".join(
-            f"            5'd{k}: mres = prod[{k + 31}:{k}];" for k in usage["mul_shifts"]
-        )
+        arms = "\n".join(f"            5'd{k}: mres = prod[{k + 31}:{k}];" for k in usage["mul_shifts"])
         mul_block = f"""
     // 32x32 signed multiply; only the product shifts the programs use.
     wire signed [63:0] prod = $signed(va) * $signed(vb);
@@ -436,6 +466,13 @@ def _render_gp(cfg: GpuConfig, image: ProgramImage) -> str:
         endcase
     end"""
     has_div = "DIV" in ops
+    div = _div_blocks(cfg.div_bits) if has_div else {"decl": "", "seq": "", "reset": "", "cycles": "0"}
+    if "MUL" in ops and "MAD" in ops:
+        acc_update = "\n                    if (op == OP_MUL || op == OP_MAD) acc <= res;"
+    elif "MUL" in ops:
+        acc_update = "\n                    if (op == OP_MUL) acc <= res;"
+    else:
+        acc_update = ""
     usage_text = (
         f"ops={','.join(ops)}; mul_shifts={usage['mul_shifts']}; "
         f"shri={usage['shri_amounts']}; shli={usage['shli_amounts']}"
@@ -443,29 +480,25 @@ def _render_gp(cfg: GpuConfig, image: ProgramImage) -> str:
     return _fill(
         _GP,
         USAGE=usage_text,
+        DIVB=cfg.div_bits,
+        DIVCYC=div["cycles"],
         PCW=pcw,
         PCW1=pcw - 1,
         OPCODES=opcode_lines,
         ROM_WORDS=len(image.instrs),
         ROM=rom_lines,
         MUL_BLOCK=mul_block,
-        DIV_DECL=_DIV_DECL if has_div else "",
+        DIV_DECL=div["decl"],
         ALU_CASES="\n".join(cases),
-        DIV_WRITE=_DIV_WRITE if has_div else "",
-        DIV_RESET=_DIV_RESET if has_div else "",
-        ACC_UPDATE=(
-            "\n                    if (op == OP_MUL || op == OP_MAD) acc <= res;"
-            if ("MUL" in ops and "MAD" in ops)
-            else ("\n                    if (op == OP_MUL) acc <= res;" if "MUL" in ops else "")
-        ),
-        DIV_ISSUE=_DIV_ISSUE if has_div else "",
-        DIV_STATES=_DIV_STATES if has_div else "",
+        DIV_STALL=" || (e_div && !div_done)" if has_div else "",
+        WRITE_EN="(res_we || (op == OP_DIV))" if has_div else "res_we",
+        WRITE_DATA="(op == OP_DIV) ? div_res : res" if has_div else "res",
+        DIV_RESET=div["reset"],
+        ACC_UPDATE=acc_update,
+        DIV_SEQ=div["seq"],
     )
 
 
-# =============================================================================
-# wgpu_front.v -- command processor
-# =============================================================================
 def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     """Command processor for ``cfg.geometry_cores`` geometry processors."""
     n = cfg.geometry_cores

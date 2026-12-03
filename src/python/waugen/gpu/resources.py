@@ -17,7 +17,7 @@ from .config import GpuConfig
 from .isa import ProgramImage
 from .model import COLOR_BITS, DEPTH_BITS, EDGE_BITS
 
-RESOURCE_MODEL_VERSION = "wgpu_resource_model_v2"
+RESOURCE_MODEL_VERSION = "wgpu_resource_model_v3"
 
 # (depth, width) shapes of one Cyclone IV M9K block.
 _M9K_SHAPES = ((8192, 1), (4096, 2), (2048, 4), (1024, 9), (512, 18), (256, 36))
@@ -51,7 +51,8 @@ def estimate(config: GpuConfig, image: ProgramImage) -> dict:
     if ops & {"MUL", "MAD"}:
         gp += 90 + 32 * len(usage["mul_shifts"])
     if "DIV" in ops:
-        gp += 230
+        gp += 230 + 60 * (config.div_bits - 1)  # one extra subtract/mux stage per quotient bit
+    gp += 150  # three-stage pipeline: forwarding muxes, stall/flush control
     gp += 32 * (len(usage["shri_amounts"]) + len(usage["shli_amounts"])) // 2
     gp += 40 * len(ops & {"ADD", "SUB", "MIN", "MAX", "ADDI", "ANDI"})
     cores = config.geometry_cores

@@ -210,6 +210,21 @@ vs_unlit:
 """
 
 
+# Staging registers for the setup program's 21 interpolant outputs. All
+# results are computed first and emitted as one OUT burst at the end: only the
+# core holding the in-order retirement token may write raster parameters, so
+# OUTs spread through the program would serialise the geometry cores. These
+# registers are dead during setup: vertex-shader inputs r1-r7, the unused
+# eighth field of each copied vertex record (r15, r23, r31) and the
+# vertex-shader-only temporaries t3, cx..spc (r83-r93).
+_STAGE_REGS = (1, 2, 3, 4, 5, 6, 7, 15, 23, 31, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93)
+
+
+def _stage(k: int, which: str) -> str:
+    """Staging register of attribute k; ``which`` is 'o' (origin), 'x' or 'y'."""
+    return f"r{_STAGE_REGS[k * 3 + 'oxy'.index(which)]}"
+
+
 def _edge(k: int, i: int, j: int) -> str:
     """Edge function of the edge from vertex i to vertex j (inside >= 0)."""
     return f"""
@@ -218,12 +233,9 @@ def _edge(k: int, i: int, j: int) -> str:
   SUB t0, ox, X{i}
   SUB t1, oy, Y{i}
   MUL t2, ea, t0, 0
-  MAD t2, eb, t1, 0
-  OUT {k}, t2
-  SHLI t2, ea, 4
-  OUT {7 + k}, t2
-  SHLI t2, eb, 4
-  OUT {14 + k}, t2"""
+  MAD {_stage(k, 'o')}, eb, t1, 0
+  SHLI {_stage(k, 'x')}, ea, 4
+  SHLI {_stage(k, 'y')}, eb, 4"""
 
 
 def _attr(k: int, field: str) -> str:
@@ -231,32 +243,38 @@ def _attr(k: int, field: str) -> str:
     return f"""
   SUB da1, v1{field}, v0{field}
   SUB da2, v2{field}, v0{field}
-  MUL gx, da1, u1, 20
-  MAD gx, da2, u2, 20
-  OUT {7 + k}, gx
-  MUL gy, da1, w1, 20
-  MAD gy, da2, w2, 20
-  OUT {14 + k}, gy
-  MUL t0, gx, ofx, 4
-  MAD t0, gy, ofy, 4
-  ADD t0, t0, v0{field}
-  OUT {k}, t0"""
+  MUL {_stage(k, 'x')}, da1, u1, 20
+  MAD {_stage(k, 'x')}, da2, u2, 20
+  MUL {_stage(k, 'y')}, da1, w1, 20
+  MAD {_stage(k, 'y')}, da2, w2, 20
+  MUL t0, {_stage(k, 'x')}, ofx, 4
+  MAD t0, {_stage(k, 'y')}, ofy, 4
+  ADD {_stage(k, 'o')}, t0, v0{field}"""
+
+
+def _out_burst(ks: list[int]) -> str:
+    lines = []
+    for k in ks:
+        lines += [f"  OUT {k}, {_stage(k, 'o')}", f"  OUT {7 + k}, {_stage(k, 'x')}", f"  OUT {14 + k}, {_stage(k, 'y')}"]
+    return "".join("\n" + line for line in lines)
 
 
 
 def setup_source(*, depth: bool, gouraud: bool) -> str:
     """Triangle setup: culling, bbox, edge functions, attribute gradients."""
     attrs = []
+    burst = [0, 1, 2]
     if depth:
         attrs.append(_attr(3, "z"))
-    attrs.append(_attr(4, "r"))
-    attrs.append(_attr(5, "g"))
-    attrs.append(_attr(6, "b"))
+        burst.append(3)
+    if gouraud:
+        attrs += [_attr(4, "r"), _attr(5, "g"), _attr(6, "b")]
+        burst += [4, 5, 6]
+    out_burst = _out_burst(burst)
     if not gouraud:
         # Flat shading: lanes ignore the colour gradients; the provoking
         # vertex colour is the block-origin value.
-        attrs = attrs[:1] if depth else []
-        attrs += [f"\n  OUT {k}, v0{f}" for k, f in ((4, "r"), (5, "g"), (6, "b"))]
+        out_burst += "".join(f"\n  OUT {k}, v0{f}" for k, f in ((4, "r"), (5, "g"), (6, "b")))
     return (
         """
 ; Triangle setup: near/guard-band/back-face culling, screen bbox aligned to
@@ -337,6 +355,7 @@ setup:
   SUB t0, r0, t0
   DIV w2, t0, area""" if gouraud or depth else "")
         + "".join(attrs)
+        + out_burst
         + """
   OUT 21, bx0
   OUT 22, by0

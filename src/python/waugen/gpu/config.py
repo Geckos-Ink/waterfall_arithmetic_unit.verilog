@@ -41,6 +41,7 @@ class GpuConfig:
     vertex_slots: int
     programs: tuple[str, ...]
     geometry_cores: int = 1
+    div_bits: int = 4
     logic_budget: int = 20000
     m9k_budget: int = 66
     device_preset: str = "intel_de0_nano"
@@ -157,6 +158,9 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
     gcores = int(geometry.get("cores", 1))
     if not 1 <= gcores <= 8:
         raise GpuConfigError("geometry.cores must be in [1, 8]")
+    div_bits = int(geometry.get("div_bits_per_clock", 4))
+    if div_bits not in (1, 2, 3, 4, 6):
+        raise GpuConfigError("geometry.div_bits_per_clock must divide 48 and be <= 6 (1, 2, 3, 4 or 6)")
     if vslots < 32:
         raise GpuConfigError("memory.vertex_slots must be >= 32 (one VERTS command carries up to 32 vertices)")
     device = payload.get("device", {})
@@ -171,6 +175,7 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
         vertex_slots=vslots,
         programs=programs,
         geometry_cores=gcores,
+        div_bits=div_bits,
         logic_budget=int(device.get("logic_budget", 20000)),
         m9k_budget=int(device.get("m9k_budget", 66)),
         device_preset=str(device.get("preset", "intel_de0_nano")),

@@ -54,6 +54,18 @@ the reports and `.sof` under `build/<Label>/`. Compile with Quartus Lite
 (`-QuartusRoot`, default `C:\altera_lite\25.1std`). The scripts stop the
 benign `TBBmalloc` stderr line from aborting PowerShell, as the WAU scripts do.
 
+## Scenarios
+
+`--scene` also accepts a scenario directory: a `scenario.json` plus assets
+(binary FBX mesh, PNG texture). The first one is
+[`scenarios/carrot-man`](scenarios/carrot-man), an imported character whose
+texture is baked host-side and whose alpha-cutout foliage is turned into
+geometry:
+
+```bash
+python demo/de0-nano/gpu/host/run_wgpu.py --scene demo/de0-nano/gpu/scenarios/carrot-man --frames 16 --gif
+```
+
 ## Files
 
 | Path | Role |

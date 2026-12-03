@@ -8,7 +8,7 @@ This repository is the **toolchain that builds one**. You describe your kernel i
 
 It is **silicon-verified**: the same flow has been taken end-to-end onto a Terasic DE0-Nano (Intel Cyclone IV E), where 795/795 random and corner-case operand pairs, 150/150 real Iris samples, 1032/1032 `CWs/example-program.cw` stress cases, and 1552/1552 `CWs/stress/mesh_stress.cw` triggers (1032 random + 520 real MNIST pixels) round-tripped through the live mesh and matched the software reference (see [DE0-Nano demo](#de0-nano-real-silicon-implementation)).
 
-The same generator principles also drive **WGPU**, a generated 3D GPU: programmable fixed-point geometry cores (vertex shader + triangle setup microcode, ALU pruned to exactly what the programs use) feeding a lockstep array of pixel lanes that each own a slice of the colour and depth buffers. On the DE0-Nano it renders lit, Gouraud-shaded, depth-buffered, dithered scenes with 4 geometry cores + 32 pixel lanes in 17,625 LEs, and 28/28 framebuffer screenshots read back over JTAG matched the bit-exact model byte for byte (see [WGPU](#wgpu--generated-3d-gpu-on-the-de0-nano)).
+The same generator principles also drive **WGPU**, a generated 3D GPU: programmable fixed-point geometry cores (vertex shader + triangle setup microcode, ALU pruned to exactly what the programs use) feeding a lockstep array of pixel lanes that each own a slice of the colour and depth buffers. On the DE0-Nano it renders lit, Gouraud-shaded, depth-buffered, dithered scenes — including an imported FBX character — with 4 pipelined geometry cores + 32 pixel lanes in 18,726 LEs, and every framebuffer screenshot read back over JTAG (49/49 across both images) matched the bit-exact model byte for byte (see [WGPU](#wgpu--generated-3d-gpu-on-the-de0-nano)).
 
 Typical uses: experimenting with small FPGA-side math accelerators, teaching dataflow / NoC concepts on real silicon, or as a reusable reference for the "high-level kernel → generated RTL → working bitstream" path.
 
@@ -433,7 +433,7 @@ iverilog -g2005-sv -I src/verilog/generated -o /tmp/wau_sim \
   - `scheduler.py`: offline schedule timeline + 64-bit word encoding
   - `verilog_emit.py`: WAU-specific RTL + report renderers (router/cache observability counters and the `wau_host_mmio` register file live here); generated-project assembly is delegated to `thirds/veribuilder`
   - `cli.py`: CLI entrypoint
-  - `gpu/`: the WGPU generator — `config.py` (schema), `isa.py` (geometry-core ISA, assembler, bit-exact executor), `shaders.py` (register ABI + built-in `vs_lit`/`vs_unlit`/`setup` programs), `model.py` (bit-exact GPU model / oracle), `scene.py` (matrices, meshes, command streams), `emit.py` (RTL), `resources.py` (LE/M9K model + fit), `sim.py` (iverilog harness), `image.py` (PNG), `cli.py` (`gpu-*` subcommands)
+  - `gpu/`: the WGPU generator — `config.py` (schema), `isa.py` (geometry-core ISA, assembler, bit-exact executor), `shaders.py` (register ABI + built-in `vs_lit`/`vs_unlit`/`setup` programs), `model.py` (bit-exact GPU model / oracle), `scene.py` (matrices, meshes, command streams, texture baking, scenarios), `fbx.py` (binary FBX reader), `emit.py` (RTL), `resources.py` (LE/M9K model + fit), `sim.py` (iverilog harness), `image.py` (PNG), `cli.py` (`gpu-*` subcommands)
 - `thirds/veribuilder/`: standalone-ready Python package for dynamic Verilog project construction
   - `src/veribuilder/core.py`: `VerilogProject`, `GeneratedFile`, `VerilogHeader`, and `TemplateRenderer`
   - `pyproject.toml`: package metadata for publishing or installing separately
@@ -477,6 +477,7 @@ iverilog -g2005-sv -I src/verilog/generated -o /tmp/wau_sim \
 - `tests/rtl/tb_wgpu_render.v` / `tb_wgpu_vjtag_stream.v`: WGPU render testbench (side-band ports) and board-equivalent testbench (real bridge + virtual-JTAG scan model)
 - `benchmarks/de0_nano_wgpu_benchmark.txt`: live DE0-Nano WGPU run (fit, timing, per-scene cycles, 28/28 bit-exact frames) with `*_benchmark.json` / `*_animation.json` sidecars
 - `assets/wgpu/`: framebuffer screenshots captured from the board
+- `demo/de0-nano/gpu/scenarios/carrot-man/`: imported-asset test scenario (binary FBX + palette texture, `scenario.json`); `benchmarks/de0_nano_wgpu_pipelined_benchmark.txt` and `de0_nano_wgpu_carrot_man_spin.json` record its board runs
 - `demo/de0-nano/gpu/`: WGPU board project — Quartus project, streaming vJTAG bridge, board top, build/program/server scripts and `host/run_wgpu.py`
 - `demo/de0-nano/basic-example/`: end-to-end physical deployment — Quartus 25.1 project + reusable vJTAG MMIO bridge RTL + reusable Python/TCL host stack + automation scripts; produces the artifact above
 
@@ -1073,18 +1074,24 @@ closure.
 ## WGPU — generated 3D GPU on the DE0-Nano
 
 <p>
+<img src="assets/wgpu/board_carrot_man.png" width="256" alt="imported carrot-man FBX character rendered on the board">
+<img src="assets/wgpu/board_carrot_man.gif" width="256" alt="carrot-man spinning, captured frame by frame from the board">
 <img src="assets/wgpu/board_showcase.png" width="256" alt="showcase scene captured from the board">
+</p>
+<p>
 <img src="assets/wgpu/board_torus.gif" width="256" alt="rotating torus captured from the board">
 <img src="assets/wgpu/board_showcase.gif" width="256" alt="rotating showcase captured from the board">
 </p>
 
-*Framebuffer screenshots streamed back from the live DE0-Nano (128x128 RGB332, shown 2-4x). Every frame matched the software model byte for byte.*
+*Framebuffer screenshots streamed back from the live DE0-Nano (128x128 RGB332, shown 2-4x). Every frame matched the software model byte for byte. Top left: [carrot-man](demo/de0-nano/gpu/scenarios/carrot-man), an imported binary-FBX character (2,088 triangles per frame, alpha-cutout foliage turned into geometry), rendered on the FPGA and captured over JTAG.*
 
 `waugen gpu-*` generates a complete small GPU from a JSON config, following the WAU rules: one generator chain, a bit-exact software oracle, data held next to the unit that processes it, and only the components the configured programs actually need.
 
-**Pipeline.** The host builds a command stream (`waugen.gpu.scene`) and streams it into the GPU's command buffer. The command processor feeds **geometry cores** — tiny 32-bit fixed-point processors running microcode from a ROM: the vertex shader (MVP transform, perspective divide, viewport, per-vertex Blinn-Phong) and the triangle-setup program (near/guard-band/back-face culling, lane-aligned bounding box, three edge functions, plane gradients for depth and colour). Set-up triangles retire strictly in submission order to a **raster array** of pixel lanes that step in lockstep over the bounding box in serpentine order; every increment is computed once and broadcast, so a lane is just adders, an inside/depth test, a folded 4x4 Bayer dither constant and its own slice of the depth buffer. Each lane owns an interleaved slice of the framebuffer (`x mod lanes_x`, `y mod lanes_y`), so a lane's pixels never leave its memory block.
+**Pipeline.** The host builds a command stream (`waugen.gpu.scene`) and streams it into the GPU's command buffer. The command processor feeds **geometry cores** — tiny 32-bit fixed-point processors (3-stage pipeline with result forwarding, one instruction per clock, radix-16 divider) running microcode from a ROM: the vertex shader (MVP transform, perspective divide, viewport, per-vertex Blinn-Phong) and the triangle-setup program (near/guard-band/back-face culling, lane-aligned bounding box, three edge functions, plane gradients for depth and colour; all 25 raster parameters are emitted in one burst at the end, so a core holds the retirement token only briefly). Set-up triangles retire strictly in submission order to a **raster array** of pixel lanes that step in lockstep over the bounding box in serpentine order; every increment is computed once and broadcast, so a lane is just adders, an inside/depth test, a folded 4x4 Bayer dither constant and its own slice of the depth buffer. Each lane owns an interleaved slice of the framebuffer (`x mod lanes_x`, `y mod lanes_y`), so a lane's pixels never leave its memory block.
 
-**Just the needed components.** The geometry-core ALU is emitted from the assembled programs: only the opcodes they use, only the multiply product shifts they use (`0, 4, 16, 20`), only the shift-immediate amounts they use, and no divider when no program divides. Lanes get accumulators only for enabled features (`gouraud`, `depth_test`, `dither`); per-lane dither thresholds and init enables become constants. `waugen gpu-fit` ranks lane grids × geometry-core counts against the LE/M9K budget with a model that predicted the real fits within 1.7 %.
+**Just the needed components.** The geometry-core ALU is emitted from the assembled programs: only the opcodes they use, only the multiply product shifts they use (`0, 4, 16, 20`), only the shift-immediate amounts they use, and no divider when no program divides. Lanes get accumulators only for enabled features (`gouraud`, `depth_test`, `dither`); per-lane dither thresholds and init enables become constants. `waugen gpu-fit` ranks lane grids × geometry-core counts against the LE/M9K budget with a model that predicted the real fits within 1.7 % (latest: 18,642 estimated vs 18,726 real).
+
+**Importing real assets.** `waugen.gpu.fbx` reads binary FBX 7.x meshes (positions, polygons, per-corner normals/UVs, model transform) with no dependencies, and `waugen.gpu.image.read_png` decodes the texture. Without a texture unit, `textured_mesh_groups` bakes the texture: an opaque face takes the majority colour of its texture footprint (exact for palette atlases), and a face with transparent texels is subdivided on a 12x12 grid, keeping only opaque cells, double-sided — alpha-cutout foliage becomes real geometry. A scenario is a directory with `scenario.json` + assets; `--scene <dir>` works for `gpu-render`, `gpu-sim` and the board runner.
 
 ```bash
 PYTHONPATH=src/python python3 -m waugen gpu-generate --config src/python/configs/wgpu_de0_nano.json --out .build/wgpu_rtl
@@ -1102,20 +1109,25 @@ PYTHONPATH=src/python python3 -m waugen gpu-sim --config src/python/configs/wgpu
 PYTHONPATH=src/python python3 -m waugen gpu-fit --config src/python/configs/wgpu_de0_nano.json
 ```
 
+```bash
+PYTHONPATH=src/python python3 -m waugen gpu-sim --config src/python/configs/wgpu_de0_nano.json --scene demo/de0-nano/gpu/scenarios/carrot-man --out .build/carrot_rtl.png
+```
+
 Board flow: [`demo/de0-nano/gpu/README.md`](demo/de0-nano/gpu/README.md).
 
-**Measured on the board (2026-12-03, 25 MHz GPU clock, [`benchmarks/de0_nano_wgpu_benchmark.txt`](benchmarks/de0_nano_wgpu_benchmark.txt)).**
+**Measured on the board (2026-12-03, 25 MHz GPU clock; [`de0_nano_wgpu_benchmark.txt`](benchmarks/de0_nano_wgpu_benchmark.txt), [`de0_nano_wgpu_pipelined_benchmark.txt`](benchmarks/de0_nano_wgpu_pipelined_benchmark.txt)).**
 
-| | 1 geometry core | 4 geometry cores |
-|---|---|---|
-| Logic elements | 13,522 (61 %) | 17,625 (79 %) |
-| M9K | 60 / 66 | 64 / 66 |
-| Setup slack / Fmax | +14.8 ns / 39.8 MHz | +15.6 ns / 41.0 MHz |
-| Showcase frame (680 tris) | 306,107 cycles | 176,990 cycles (1.72x) |
-| Torus frame (480 tris) | 198,733 cycles | 112,065 cycles (1.77x) |
-| Frames bit-exact on silicon | 20 / 20 | 28 / 28 |
+| | 1 core (bring-up) | 4 cores, 2 clk/instr | 4 pipelined cores (current) |
+|---|---|---|---|
+| Logic elements | 13,522 (61 %) | 17,625 (79 %) | 18,726 (84 %) |
+| M9K | 60 / 66 | 64 / 66 | 64 / 66 |
+| Setup slack / Fmax | +14.8 ns / 39.8 MHz | +15.6 ns / 41.0 MHz | +14.3 ns / 38.9 MHz |
+| Showcase frame (680 tris) | 306,107 cycles | 176,990 cycles | **46,173 cycles (6.6x)** |
+| Torus frame (480 tris) | 198,733 cycles | 112,065 cycles | **30,604 cycles (6.5x)** |
+| carrot-man frame (2,088 tris) | — | — | 221,814 cycles (8.9 ms) |
+| Frames bit-exact on silicon | 20 / 20 | 28 / 28 | 21 / 21 |
 
-Cores in the final image: 4 geometry cores + 32 pixel lanes. The pipeline is geometry-bound (the lane array is busy 3-5 % of a frame); further scaling is limited by M9K blocks, not logic. Readback of a full frame takes ~0.1 s over JTAG; a showcase frame is 7.1 ms of GPU time.
+Cores in the current image: 4 geometry cores + 32 pixel lanes in 18,726 LEs. The geometry side is still the limit (raster array busy 8-17 % of a frame); further scaling is limited by M9K blocks, not logic. Readback of a full frame takes ~0.1 s over JTAG; a showcase frame is 1.8 ms of GPU work (~540 fps of pure GPU time).
 
 **MMIO map (`wgpu_top`).** `0x00` CTRL (bit0 kick, bit1 clear counters), `0x01` STATUS (bit0 busy, bit1 done), `0x02` START, `0x03` ID `0x57475055`, `0x04` LANES, `0x05` SIZE, `0x06` FEATURE, `0x07` CMDWRDS, `0x08` CYCLES, `0x09` GPBUSY, `0x0A` RSBUSY, `0x0B` VERTS, `0x0C` TRIS, `0x0D` CULLED, `0x0E` RASTER, `0x0F` PIXTEST, `0x10` PIXWR, `0x11` STEPS, `0x12` VERSION, `0x13` GPCORES.
 

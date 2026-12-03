@@ -193,4 +193,5 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SDAT
 
 set_global_assignment -name LAST_QUARTUS_VERSION "25.1std.0 Lite Edition"
 
+
 set_global_assignment -name VERILOG_MACRO "WGPU_BOARD_CLOCK_DIVIDE_LOG2=1"

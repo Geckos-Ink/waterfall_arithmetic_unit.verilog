@@ -153,6 +153,9 @@ for gpu_cfg in wgpu_de0_nano wgpu_de0_nano_1core; do
     python3 -m waugen gpu-sim --config "src/python/configs/${gpu_cfg}.json" --scene "$scene" --work "$ROOT_BUILD_DIR/${gpu_cfg}_${scene}"
   done
 done
+echo "[iverilog] WGPU scenario carrot-man (imported FBX, 2088 triangles)"
+python3 -m waugen gpu-sim --config src/python/configs/wgpu_de0_nano.json \
+  --scene demo/de0-nano/gpu/scenarios/carrot-man --work "$ROOT_BUILD_DIR/wgpu_carrot_man"
 echo "[iverilog] WGPU board bridge (vJTAG stream) parity"
 python3 tests/python/test_gpu_rtl.py GpuRtlParityTests.test_triangle_through_board_bridge
 

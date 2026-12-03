@@ -441,3 +441,221 @@ def demo_scene(name: str, frame: int = 0, frames: int = 1) -> Scene:
 
 
 DEMO_SCENES = ("triangle", "cube", "torus", "showcase")
+
+
+# --- imported assets ------------------------------------------------------------------
+def textured_mesh_groups(
+    mesh_path: str,
+    texture_path: str | None = None,
+    *,
+    fit_height: float = 2.0,
+    default_color: Vec3 = (200.0, 200.0, 200.0),
+    cutout_grid: int = 12,
+) -> list[tuple[Mesh, Vec3]]:
+    """Import an FBX mesh and bake its texture into per-colour mesh groups.
+
+    WGPU has no texture unit: each polygon takes the texel colour found at its
+    texture footprint (majority vote over a probe grid), which is exact for
+    palette-atlas assets where every face sits inside one swatch. Triangles
+    whose footprint contains transparent texels (alpha-cutout cards such as
+    foliage) are subdivided on a ``cutout_grid`` barycentric grid and only the
+    opaque cells are kept, double-sided, each with its own texel colour.
+    Triangles are grouped by colour so each group renders as one lit material. The FBX model
+    transform is applied, then the asset is centred on x/z, put on y = 0 and
+    scaled to ``fit_height``.
+    """
+    from .fbx import euler_xyz_matrix, load_fbx_meshes
+    from .image import read_png
+
+    texels = read_png(texture_path) if texture_path else None
+    groups: dict[Vec3, tuple[dict, list[tuple[int, int, int]], list[Vec3], list[Vec3]]] = {}
+    placed: list[tuple[list[Vec3], list[list[int]], list[Vec3] | None, list | None]] = []
+    for fm in load_fbx_meshes(mesh_path):
+        rot = euler_xyz_matrix(fm.rotation_deg)
+        sx, sy, sz = fm.scaling
+
+        def xf(p: Vec3, rot=rot, sx=sx, sy=sy, sz=sz, t=fm.translation) -> Vec3:
+            q = (p[0] * sx, p[1] * sy, p[2] * sz)
+            return tuple(sum(rot[r][c] * q[c] for c in range(3)) + t[r] for r in range(3))  # type: ignore[return-value]
+
+        def nf(n: Vec3, rot=rot) -> Vec3:
+            v = tuple(sum(rot[r][c] * n[c] for c in range(3)) for r in range(3))
+            return _norm(v)  # type: ignore[arg-type]
+
+        positions = [xf(p) for p in fm.positions]
+        normals = [nf(n) for n in fm.corner_normals] if fm.corner_normals else None
+        placed.append((positions, fm.polygons, normals, fm.corner_uvs))
+    allp = [p for pos, *_ in placed for p in pos]
+    lo = [min(p[i] for p in allp) for i in range(3)]
+    hi = [max(p[i] for p in allp) for i in range(3)]
+    k = fit_height / max(1e-9, hi[1] - lo[1])
+    centre = ((lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2)
+
+    def sample(uv) -> tuple[float, float, float, float]:
+        h, w = len(texels), len(texels[0])
+        x = min(w - 1, max(0, int((uv[0] % 1.0) * w)))
+        y = min(h - 1, max(0, int((1.0 - (uv[1] % 1.0)) * h)))
+        return tuple(float(c) for c in texels[y][x])  # type: ignore[return-value]
+
+    def emit(color: Vec3, corners: list[tuple[Vec3, Vec3]]) -> None:
+        """Add one triangle (world position, normal per corner) to its colour group."""
+        vmap, tris, gpos, gnrm = groups.setdefault(color, ({}, [], [], []))
+        idx = []
+        for p, nrm in corners:
+            q = ((p[0] - centre[0]) * k, (p[1] - centre[1]) * k, (p[2] - centre[2]) * k)
+            key = tuple(round(v, 5) for v in q) + tuple(round(v, 3) for v in nrm)
+            if key not in vmap:
+                vmap[key] = len(gpos)
+                gpos.append(q)
+                gnrm.append(nrm)
+            idx.append(vmap[key])
+        tris.append((idx[0], idx[1], idx[2]))
+
+    def lerp3(a, b, c, s, t):
+        return tuple(a[i] + (b[i] - a[i]) * s + (c[i] - a[i]) * t for i in range(len(a)))
+
+    grid = cutout_grid
+    for positions, polygons, normals, uvs in placed:
+        corner = 0
+        for poly in polygons:
+            n = len(poly)
+            cps = [positions[cp] for cp in poly]
+            if normals is not None:
+                cns = list(normals[corner : corner + n])
+            else:
+                a, b, d = cps[0], cps[1], cps[2]
+                fn = _norm(_cross((b[0] - a[0], b[1] - a[1], b[2] - a[2]), (d[0] - a[0], d[1] - a[1], d[2] - a[2])))
+                cns = [fn] * n
+            cuv = list(uvs[corner : corner + n]) if (texels is not None and uvs is not None) else None
+            corner += n
+            for c in range(1, n - 1):
+                tri = (0, c, c + 1)
+                P = [cps[i] for i in tri]
+                N = [cns[i] for i in tri]
+                if cuv is None:
+                    emit(default_color, list(zip(P, N)))
+                    continue
+                U = [cuv[i] for i in tri]
+                # Alpha cutout? Probe the triangle's texture footprint on the grid.
+                cells = []
+                for i in range(grid):
+                    for j in range(grid - i):
+                        cells.append((i, j, False))
+                        if i + j + 1 < grid:
+                            cells.append((i, j, True))
+                probes = []
+                for i, j, flip in cells:
+                    if flip:
+                        s, t = (i + 2 / 3) / grid, (j + 2 / 3) / grid
+                    else:
+                        s, t = (i + 1 / 3) / grid, (j + 1 / 3) / grid
+                    probes.append(sample(lerp3(U[0], U[1], U[2], s, t)))
+                if all(p[3] >= 128 for p in probes):
+                    # Opaque face: one colour by majority vote (palette atlases).
+                    votes: dict[Vec3, int] = {}
+                    for p in probes:
+                        votes[p[:3]] = votes.get(p[:3], 0) + 1
+                    color = max(sorted(votes), key=lambda col: votes[col])
+                    emit(color, list(zip(P, N)))
+                    continue
+                # Cutout face: keep only opaque grid cells, both windings, so
+                # the alpha-tested shape becomes real geometry.
+                for (i, j, flip), probe in zip(cells, probes):
+                    if probe[3] < 128:
+                        continue
+                    if flip:
+                        st = [((i + 1) / grid, j / grid), ((i + 1) / grid, (j + 1) / grid), (i / grid, (j + 1) / grid)]
+                    else:
+                        st = [(i / grid, j / grid), ((i + 1) / grid, j / grid), (i / grid, (j + 1) / grid)]
+                    pts = [lerp3(P[0], P[1], P[2], s, t) for s, t in st]
+                    nrm = [_norm(lerp3(N[0], N[1], N[2], s, t)) for s, t in st]
+                    emit(probe[:3], list(zip(pts, nrm)))
+                    back = [(-v[0], -v[1], -v[2]) for v in nrm]
+                    emit(probe[:3], [(pts[0], back[0]), (pts[2], back[2]), (pts[1], back[1])])
+    return [(Mesh(gpos, gnrm, tris), color) for color, (_, tris, gpos, gnrm) in sorted(groups.items())]
+
+
+@dataclass
+class Scenario:
+    """A data-only render scenario (see ``demo/de0-nano/gpu/scenarios``)."""
+
+    name: str
+    groups: list[tuple[Mesh, Vec3]]
+    camera: Camera
+    light_dir: Vec3
+    ambient: float
+    background: int
+    diffuse_gain: float
+    specular: Vec3
+    spin_deg: float
+    base_yaw_deg: float
+    ground: Material | None
+    ground_size: float
+
+    def scene(self, frame: int = 0, frames: int = 1) -> Scene:
+        yaw = math.radians(self.base_yaw_deg + self.spin_deg * frame / max(1, frames))
+        model = rotate_y(yaw)
+        objects = []
+        if self.ground is not None:
+            objects.append(SceneObject(plane(self.ground_size, 6), identity(), self.ground))
+        for mesh, color in self.groups:
+            mat = Material(tuple(min(255.0, c * self.diffuse_gain) for c in color), self.specular)  # type: ignore[arg-type]
+            objects.append(SceneObject(mesh, model, mat))
+        return Scene(objects, self.camera, self.light_dir, self.ambient, self.background)
+
+
+def load_scenario(path: str) -> Scenario:
+    """Load ``scenario.json``; asset paths are relative to the JSON file."""
+    import json
+    from pathlib import Path
+
+    spec_path = Path(path)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    base = spec_path.parent
+    tex = spec.get("texture")
+    groups = textured_mesh_groups(
+        str(base / spec["mesh"]),
+        str(base / tex) if tex else None,
+        fit_height=float(spec.get("fit_height", 2.0)),
+        cutout_grid=int(spec.get("cutout_grid", 12)),
+    )
+    cam = spec.get("camera", {})
+    ground = spec.get("ground")
+    return Scenario(
+        name=str(spec.get("name", spec_path.parent.name)),
+        groups=groups,
+        camera=Camera(
+            eye=tuple(cam.get("eye", (0.0, 1.2, 4.0))),  # type: ignore[arg-type]
+            target=tuple(cam.get("target", (0.0, 1.0, 0.0))),  # type: ignore[arg-type]
+            fov_deg=float(cam.get("fov_deg", 45.0)),
+            near=float(cam.get("near", 0.5)),
+            far=float(cam.get("far", 30.0)),
+        ),
+        light_dir=tuple(spec.get("light_dir", (0.4, 0.8, 0.6))),  # type: ignore[arg-type]
+        ambient=float(spec.get("ambient", 0.25)),
+        background=int(spec.get("background_rgb332", 0x01)),
+        diffuse_gain=float(spec.get("diffuse_gain", 0.85)),
+        specular=tuple(spec.get("specular", (60.0, 60.0, 60.0))),  # type: ignore[arg-type]
+        spin_deg=float(spec.get("spin_deg", 360.0)),
+        base_yaw_deg=float(spec.get("yaw_deg", 0.0)),
+        ground=Material(tuple(ground["color"]), (20.0, 20.0, 20.0)) if ground else None,  # type: ignore[arg-type]
+        ground_size=float(ground.get("size", 4.0)) if ground else 0.0,
+    )
+
+
+def resolve_scene(spec: str):
+    """``spec`` is a demo-scene name or a scenario (``scenario.json`` or its directory).
+
+    Returns ``(name, make)`` where ``make(frame, frames)`` builds the :class:`Scene`.
+    """
+    from pathlib import Path
+
+    if spec in DEMO_SCENES:
+        return spec, lambda frame=0, frames=1: demo_scene(spec, frame, frames)
+    path = Path(spec)
+    if path.is_dir():
+        path = path / "scenario.json"
+    if path.suffix == ".json" and path.is_file():
+        scenario = load_scenario(str(path))
+        return scenario.name, scenario.scene
+    raise ValueError(f"unknown scene {spec!r}: use one of {DEMO_SCENES} or a scenario.json path")

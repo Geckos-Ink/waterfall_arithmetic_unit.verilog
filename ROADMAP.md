@@ -13,6 +13,19 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-12-03, later)
+
+WGPU geometry-core speed-up and the first imported-asset scenario, both on silicon.
+
+- Geometry cores are now a 3-stage pipeline with result forwarding (1 instruction/clock instead of 2) and a radix-16 divider (12 clocks per DIV instead of 48, `geometry.div_bits_per_clock`).
+- The setup microcode emits all 25 raster parameters as one OUT burst at the end; before, each core held the in-order retirement token across its DIVs and the four cores serialised.
+- Board: 18,726 LE (84 %), 64/66 M9K, +14.3 ns slack at 25 MHz. Showcase 176,990 -> 46,173 cycles (3.8x; 6.6x the 1-core bring-up), torus 3.7x; 21/21 frames bit-exact. Record: `benchmarks/de0_nano_wgpu_pipelined_benchmark.txt`.
+- Asset import: dependency-free binary FBX reader (`waugen.gpu.fbx`), PNG reader, host-side texture baking with alpha-cutout-to-geometry, data-only scenarios (`--scene <dir>`). `demo/de0-nano/gpu/scenarios/carrot-man`: 2,088 triangles per frame, 16-frame spin bit-exact on the board.
+
+Remaining from the earlier WGPU list: item 1 is done except relaxing the per-object SETREG barrier; items 2-5 are open. New:
+6. A real texture unit (per-lane texel fetch from a small shared atlas) to replace host-side baking, and alpha test in the lanes.
+7. A larger command buffer or an SDRAM-backed command stream: carrot-man needs 31 kicks of 512 words, and the per-kick JTAG round trips dominate host time (0.68 s per frame vs 8.9 ms of GPU work).
+
 ## Progress Update (2026-12-03)
 
 WGPU: a generated 3D GPU, taken to silicon on the DE0-Nano the same day.
