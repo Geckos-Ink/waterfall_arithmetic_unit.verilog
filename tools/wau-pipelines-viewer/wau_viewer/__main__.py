@@ -14,6 +14,13 @@ that interleaves flow ids to exercise the multi-issue coordinator's
 concurrency on the mesh, or a stream of real MNIST pixels
 (``--mnist-images``) so the animated elaboration runs on representative data
 rather than an RNG.
+
+WGPU mode (``--gpu-config <wgpu config> --scene <scene>``) plays a 3D GPU
+scene through the generated WGPU instead: its geometry cores are a WAU grid on
+the WAU ``lines`` highways, so the animation shows the coordinator feeding
+them over the control plane, their results coming back over the data plane,
+in-order triangle retirement into the raster array, and the framebuffer
+filling up (see ``gpu_trace`` / ``gpu_view``).
 """
 
 from __future__ import annotations
@@ -44,6 +51,71 @@ def _load_stimulus(path: Path) -> List[Tuple[int, int, int]]:
     return out
 
 
+def _run_gpu(args) -> int:
+    """WGPU mode: trace the generated GPU, then record / play the animation."""
+    from .gpu_trace import replayed_framebuffer, run_gpu_trace
+
+    build_dir = args.build_dir
+    if build_dir is None:
+        repo_root = find_repo_root()
+        base = repo_root if repo_root is not None else Path.cwd()
+        build_dir = base / ".build" / "viewer" / f"wgpu_{Path(args.scene).name}"
+    print(f"[wau-viewer] tracing WGPU {args.gpu_config} scene={args.scene} in {build_dir}…",
+          file=sys.stderr)
+    run = run_gpu_trace(args.gpu_config, args.scene, build_dir)
+    if replayed_framebuffer(run) != run.model_rgb332:
+        raise SystemExit("[wau-viewer] traced pixel writes do not rebuild the model's framebuffer")
+    cycles = run.trace.cycles
+    print(f"[wau-viewer] {len(cycles)} traced clocks, "
+          f"{sum(c.retired for c in cycles)} triangles retired, "
+          f"{sum(c.culled for c in cycles)} culled; framebuffer matches the model",
+          file=sys.stderr)
+    if args.dump_trace:
+        args.dump_trace.parent.mkdir(parents=True, exist_ok=True)
+        args.dump_trace.write_text((run.workdir / "gpu_trace.log").read_text(encoding="utf-8"),
+                                   encoding="utf-8")
+    if args.record:
+        from .gpu_view import record_gpu_run
+
+        out_path = record_gpu_run(
+            run, args.record,
+            cycles_per_frame=args.cycles_per_frame,
+            framerate=args.framerate,
+            gif_max_width=args.gif_width,
+        )
+        print(f"[wau-viewer] wrote {out_path}")
+        return 0
+    if args.headless:
+        return 0
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from .gpu_view import GpuFrameRenderer
+
+    app = QApplication(sys.argv)
+    renderer = GpuFrameRenderer(run)
+    frames = renderer.frame_cycles(args.cycles_per_frame)
+    label = QLabel()
+    label.setWindowTitle(f"WGPU on the WAU fabric - {args.scene}")
+    state = {"i": 0}
+
+    def tick() -> None:
+        if state["i"] >= len(frames):
+            timer.stop()
+            return
+        label.setPixmap(QPixmap.fromImage(renderer.render(frames[state["i"]])))
+        state["i"] += 1
+
+    timer = QTimer()
+    timer.timeout.connect(tick)
+    timer.start(max(1, 1000 // max(1, args.framerate)))
+    tick()
+    label.show()
+    return app.exec()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="wau_viewer")
     src = parser.add_argument_group("circuit source")
@@ -61,6 +133,13 @@ def main(argv=None) -> int:
                      help="base config for --cw (default: src/python/configs/wau_cw_fit_base.json)")
     src.add_argument("--flow-id", type=int, default=DEFAULT_CW_FLOW_ID,
                      help="flow id assigned to the compiled .cw kernel")
+    src.add_argument("--gpu-config", type=Path, default=None,
+                     help="WGPU config JSON (e.g. src/python/configs/wgpu_de0_nano.json): "
+                          "trace a 3D scene through the generated GPU instead of a WAU")
+    src.add_argument("--scene", default="cube",
+                     help="WGPU scene for --gpu-config: a demo name or a scenario dir (default cube)")
+    src.add_argument("--cycles-per-frame", type=int, default=4,
+                     help="WGPU mode: simulated clocks per rendered frame (default 4)")
     src.add_argument("--build-dir", type=Path, default=None,
                      help="where --config/--cw artifacts are generated "
                           "(default: <repo>/.build/viewer/<name>)")
@@ -113,6 +192,11 @@ def main(argv=None) -> int:
     out.add_argument("--dump-trace", type=Path, default=None,
                      help="copy the raw iverilog trace.log here for inspection")
     args = parser.parse_args(argv)
+
+    if args.gpu_config is not None:
+        if args.rtl_dir or args.config or args.cw:
+            parser.error("--gpu-config cannot be combined with --rtl-dir/--config/--cw")
+        return _run_gpu(args)
 
     sources = [s for s in (args.rtl_dir, args.config, args.cw) if s]
     if len(sources) != 1:
@@ -210,6 +294,9 @@ def main(argv=None) -> int:
     # been observed leaving a real, non-interactive window on screen.
     if args.headless:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        # the offscreen plugin has no font directory on Windows (boxes for text)
+        if sys.platform == "win32" and "QT_QPA_FONTDIR" not in os.environ:
+            os.environ["QT_QPA_FONTDIR"] = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 
     # import Qt lazily so simulation can be run on machines without a GUI
     from PySide6.QtWidgets import QApplication

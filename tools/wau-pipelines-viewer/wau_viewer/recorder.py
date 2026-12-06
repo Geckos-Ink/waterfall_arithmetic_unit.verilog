@@ -15,16 +15,26 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtWidgets import QWidget
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 
 GIF_MAX_WIDTH = 1000
 GIF_COLORS = 96
 
 
 class FrameRecorder:
-    def __init__(self, framerate: int = 10, gif_max_width: int = GIF_MAX_WIDTH) -> None:
+    def __init__(
+        self,
+        framerate: int = 10,
+        gif_max_width: int = GIF_MAX_WIDTH,
+        gif_dither: str = "bayer",
+        gif_max_colors: int = 256,
+    ) -> None:
         self.framerate = max(1, int(framerate))
         self.gif_max_width = max(100, int(gif_max_width))
+        # Flat, unscaled drawings (WGPU mode) compress far better undithered:
+        # dither noise defeats the GIF's inter-frame differencing.
+        self.gif_dither = gif_dither
+        self.gif_max_colors = max(2, min(256, int(gif_max_colors)))
         self._tmpdir: Optional[Path] = None
         self._frame_idx = 0
         self._active = False
@@ -44,6 +54,13 @@ class FrameRecorder:
         pix: QPixmap = widget.grab()
         out = self._tmpdir / f"{self._frame_idx:06d}.png"
         pix.save(str(out), "PNG")
+        self._frame_idx += 1
+
+    def add_image(self, image: "QImage") -> None:
+        """Append an already-rendered frame (off-screen painters, no widget)."""
+        if not self._active or self._tmpdir is None:
+            return
+        image.save(str(self._tmpdir / f"{self._frame_idx:06d}.png"), "PNG")
         self._frame_idx += 1
 
     def stop_and_encode(self, out_path: Path) -> Path:
@@ -100,9 +117,9 @@ class FrameRecorder:
         # actually changed.
         vf = (
             "format=rgb24,"
-            f"scale='min({self.gif_max_width},iw)':-1:flags=lanczos,"
-            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];"
-            "[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+            f"{self._scale_filter()}"
+            f"split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors={self.gif_max_colors}[p];"
+            f"[s1][p]paletteuse=dither={self._dither_option()}:diff_mode=rectangle"
         )
         cmd = [
             "ffmpeg", "-y",
@@ -113,6 +130,19 @@ class FrameRecorder:
         ]
         cp = subprocess.run(cmd, capture_output=True, text=True)
         return cp.returncode == 0
+
+    def _scale_filter(self) -> str:
+        """The downscale step, with the width resolved here rather than in an
+        ffmpeg expression: ``scale='min(W,iw)'`` needs quotes, and a cygwin
+        ffmpeg on Windows strips them, which failed every GIF over to Pillow.
+        """
+        width = QImage(str(self._tmpdir / "000000.png")).width()
+        if width <= 0 or width <= self.gif_max_width:
+            return ""
+        return f"scale={self.gif_max_width}:-1:flags=lanczos,"
+
+    def _dither_option(self) -> str:
+        return "bayer:bayer_scale=3" if self.gif_dither == "bayer" else self.gif_dither
 
     def _encode_pillow_gif(self, out_path: Path) -> None:
         try:

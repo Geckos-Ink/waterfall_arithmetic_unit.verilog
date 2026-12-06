@@ -27,6 +27,22 @@ except ModuleNotFoundError as exc:
     from veribuilder import VerilogHeader, VerilogProject
 
 from .config import GpuConfig
+from .fabric import (
+    CORE_ID_WIDTH,
+    CTRL_DATA_LSB,
+    CTRL_ENTRY_LSB,
+    CTRL_START_BIT,
+    CTRL_WADDR_LSB,
+    CTRL_WE_BIT,
+    CTRL_WIDTH,
+    DATA_DATA_LSB,
+    DATA_DONE_BIT,
+    DATA_PORT_LSB,
+    DATA_SRC_LSB,
+    DATA_WIDTH,
+    FABRIC_FILES,
+    render_fabric,
+)
 from .isa import OPCODES, PROG_WORDS, ProgramImage
 from .model import (
     BAYER4,
@@ -511,18 +527,27 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     vs = [name for name in cfg.programs if name.startswith("vs_")][0]
     cntw = max(1, n.bit_length())
     ext = cfg.external_words > 0
+    lc = cfg.fabric_lines
+    lsz = cfg.line_size
+    IDW = CORE_ID_WIDTH
+    cw = max(1, (n - 1).bit_length())  # core id bits used inside the coordinator
+    lw = max(1, (lc - 1).bit_length())
     nxt = lambda r: f"(({r} == {gw}'d{n - 1}) ? {gw}'d0 : {r} + {gw}'d1)"  # noqa: E731
     L: list[str] = []
     a = L.append
     a("`timescale 1ns/1ps")
     a('`include "wgpu_defs.vh"')
     a("")
-    a(f"// Command processor for {n} geometry core(s). Vertices and triangles are")
-    a("// dispatched round-robin to idle cores; set-up triangles retire strictly in")
-    a("// submission order through a token, so the raster array sees exactly the")
-    a("// sequential order and results stay bit-exact. Barriers only where data")
-    a("// depends on it: TRIS waits for running vertex shaders, SETREG for idle")
-    a("// cores, CLEAR/STATE/END for every triangle to retire.")
+    a(f"// Command processor = the WAU coordinator of {n} geometry core(s) laid out")
+    a(f"// as {cfg.line_size} x {lc} on WAU `lines` highways (one hub per line). It")
+    a("// knows the cores only through packets: control packets (register writes,")
+    a("// starts) go out through each line's hub, shader OUT words and end-of-job")
+    a("// reports come back over the data plane. Vertices and triangles are")
+    a("// dispatched round-robin to idle cores; set-up results are parked per core")
+    a("// and retire strictly in submission order through a token, so the raster")
+    a("// array sees exactly the sequential order and results stay bit-exact.")
+    a("// Barriers only where data depends on it: TRIS waits for running vertex")
+    a("// shaders, SETREG for idle cores, CLEAR/STATE/END for every triangle.")
     a("module wgpu_front (")
     a("    input  wire            clk,")
     a("    input  wire            rst_n,")
@@ -539,18 +564,15 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    output reg             overflow,")
     a("    output wire [15:0]     rd_count,")
     a("    output wire [15:0]     wr_count,")
-    a(f"    output reg  [{n - 1}:0] gp_start,")
-    a("    output reg  [8:0]      gp_entry,")
-    a(f"    input  wire [{n - 1}:0] gp_busy,")
-    a(f"    input  wire [{n - 1}:0] gp_done,")
-    a(f"    input  wire [{n - 1}:0] gp_culled,")
-    a(f"    output reg  [{n - 1}:0] gp_ext_we,")
-    a("    output reg  [6:0]      gp_ext_waddr,")
-    a("    output reg  [31:0]     gp_ext_wdata,")
-    a(f"    input  wire [{n - 1}:0] gp_out_valid,")
-    a(f"    input  wire [{8 * n - 1}:0] gp_out_port,")
-    a(f"    input  wire [{32 * n - 1}:0] gp_out_data,")
-    a(f"    output wire [{n - 1}:0] gp_out_ready,")
+    a("    // WAU coordinator hubs, one per highway line: control plane out ...")
+    a(f"    output reg  [{lc - 1}:0] hub_ctl_valid,")
+    a(f"    input  wire [{lc - 1}:0] hub_ctl_ready,")
+    a(f"    output reg  [{lc * IDW - 1}:0] hub_ctl_dst,")
+    a(f"    output reg  [{lc * CTRL_WIDTH - 1}:0] hub_ctl_payload,")
+    a("    // ... and data plane in")
+    a(f"    input  wire [{lc - 1}:0] hub_res_valid,")
+    a(f"    output wire [{lc - 1}:0] hub_res_ready,")
+    a(f"    input  wire [{lc * DATA_WIDTH - 1}:0] hub_res_payload,")
     a("    output wire            param_we,")
     a("    output wire [4:0]      param_idx,")
     a("    output wire [31:0]     param_data,")
@@ -684,7 +706,9 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
         a("        end")
         a("    endtask")
     a("")
-    a("    // ---- per-core dispatch state ----")
+    a("    // ---- per-core dispatch state (coordinator slots) ----")
+    a("    // gbusy: a start was sent and its end-of-job report not yet received.")
+    a(f"    reg [{n - 1}:0] gbusy;")
     a(f"    reg [{n - 1}:0] mode_vs;")
     a(f"    reg [{n - 1}:0] finished;")
     a(f"    reg [{n - 1}:0] culled_f;")
@@ -692,14 +716,45 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a(f"    reg [{gw - 1}:0] vs_ptr;")
     a(f"    reg [{gw - 1}:0] tri_ptr;")
     a(f"    reg [VSB-1:0] vslot [0:{n - 1}];")
-    a("    // A core is engaged from its start pulse through its done pulse: in the")
-    a("    // done cycle it is neither busy nor yet marked finished.")
-    a(f"    wire [{n - 1}:0] engaged = gp_busy | gp_start | gp_done;")
+    a(f"    wire [{n - 1}:0] engaged = gbusy;")
     a("    wire vs_running = |(engaged & mode_vs);")
     a("    wire any_engaged = |engaged;")
     a("    wire all_retired = ~any_engaged & ~(|finished);")
     a("")
-    a("    // ---- vertex RAM: vertex-shader OUTs (arbitrated), triangle copies ----")
+    a("    // ---- data plane: one hub per line, one packet accepted per clock ----")
+    a("    // Round-robin over the line hubs, like the WAU coordinator collecting")
+    a("    // results. Nothing is refused for ordering reasons, so a line never")
+    a("    // stalls behind a core whose triangle is not yet due.")
+    if lc > 1:
+        a(f"    reg [{lw - 1}:0] hub_rr;")
+        a(f"    reg [{lw - 1}:0] hub_sel;")
+        a("    reg hub_any;")
+        a("    integer hi;")
+        a("    always @(*) begin")
+        a("        hub_any = 1'b0;")
+        a(f"        hub_sel = hub_rr;")
+        a(f"        for (hi = {lc - 1}; hi >= 0; hi = hi - 1) begin")
+        a(f"            if (hub_res_valid[(hub_rr + hi) % {lc}]) begin")
+        a("                hub_any = 1'b1;")
+        a(f"                hub_sel = (hub_rr + hi) % {lc};")
+        a("            end")
+        a("        end")
+        a("    end")
+        a(f"    assign hub_res_ready = hub_any ? ({lc}'d1 << hub_sel) : {lc}'d0;")
+        a(f"    wire [{DATA_WIDTH - 1}:0] rpkt = hub_res_payload[hub_sel * {DATA_WIDTH} +: {DATA_WIDTH}];")
+    else:
+        a("    wire hub_any = hub_res_valid[0];")
+        a("    assign hub_res_ready = 1'b1;")
+        a(f"    wire [{DATA_WIDTH - 1}:0] rpkt = hub_res_payload;")
+    a(f"    wire [{cw - 1}:0] r_src = rpkt[{DATA_SRC_LSB + cw - 1}:{DATA_SRC_LSB}];")
+    a(f"    wire       r_done = rpkt[{DATA_DONE_BIT}];")
+    a(f"    wire [4:0] r_port = rpkt[{DATA_PORT_LSB + 4}:{DATA_PORT_LSB}];")
+    a(f"    wire [31:0] r_data = rpkt[{DATA_DATA_LSB + 31}:{DATA_DATA_LSB}];")
+    a("    wire r_word = hub_any & ~r_done;")
+    a("    wire r_end = hub_any & r_done;")
+    a("    wire r_vs = mode_vs[r_src];")
+    a("")
+    a("    // ---- vertex RAM: vertex-shader OUT words, triangle copies ----")
     a("    reg [VSB-1:0] tidx0, tidx1, tidx2;")
     a("    reg [4:0] cc;")
     a("    reg [31:0] vram [0:(1 << VAW) - 1];")
@@ -713,56 +768,79 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("        endcase")
     a("    end")
     a("    wire [VAW-1:0] vram_ra = {copy_slot, cc[2:0]};")
-    a(f"    wire [{n - 1}:0] vs_req = gp_out_valid & mode_vs;")
-    a(f"    wire [{n - 1}:0] vs_grant = vs_req & (~vs_req + {n}'d1);")
-    a("    reg [7:0] vs_port;")
-    a("    reg [31:0] vs_data;")
-    a("    reg [VSB-1:0] vs_slot;")
-    a("    always @(*) begin")
-    a("        vs_port = 8'd0;")
-    a("        vs_data = 32'd0;")
-    a("        vs_slot = {VSB{1'b0}};")
-    for k in range(n):
-        kw = "if" if k == 0 else "else if"
-        a(f"        {kw} (vs_req[{k}]) begin")
-        a(f"            vs_port = gp_out_port[{8 * k + 7}:{8 * k}];")
-        a(f"            vs_data = gp_out_data[{32 * k + 31}:{32 * k}];")
-        a(f"            vs_slot = vslot[{k}];")
-        a("        end")
-    a("    end")
-    a("    wire vram_we = (|vs_req) & (vs_port < 8'd8);")
-    a("    wire [VAW-1:0] vram_wa = {vs_slot, vs_port[2:0]};")
+    a("    wire vram_we = r_word & r_vs & (r_port < 5'd8);")
+    a("    wire [VAW-1:0] vram_wa = {vslot[r_src], r_port[2:0]};")
     a("    integer vi;")
     a("    initial begin")
     a("        for (vi = 0; vi < (1 << VAW); vi = vi + 1) vram[vi] = 32'd0;")
     a("    end")
     a("    always @(posedge clk) begin")
-    a("        if (vram_we) vram[vram_wa] <= vs_data;")
+    a("        if (vram_we) vram[vram_wa] <= r_data;")
     a("        vram_q <= vram[vram_ra];")
     a("    end")
     a("")
-    a("    // ---- set-up OUTs: only the token holder may write raster parameters ----")
-    a("    reg tk_valid;")
-    a("    reg [7:0] tk_port;")
-    a("    reg [31:0] tk_data;")
-    a("    always @(*) begin")
-    a("        case (token)")
-    for k in range(n):
-        a(f"            {gw}'d{k}: begin tk_valid = gp_out_valid[{k}] & ~mode_vs[{k}]; "
-          f"tk_port = gp_out_port[{8 * k + 7}:{8 * k}]; tk_data = gp_out_data[{32 * k + 31}:{32 * k}]; end")
-    a("            default: begin tk_valid = 1'b0; tk_port = 8'd0; tk_data = 32'd0; end")
-    a("        endcase")
+    a("    // ---- set-up results: parked per core, copied out in token order ----")
+    a("    // A core's 25 raster parameters land in its own 32-word slot as they")
+    a("    // arrive; when its triangle is due and the raster is idle they are")
+    a("    // copied into the raster (one word per clock) and the raster started.")
+    a("    // The slot is reused only after that copy: `finished` stays set until it")
+    a("    // ends, and a core is not given a new triangle while it is finished.")
+    a(f"    reg [31:0] pbuf [0:{32 * n - 1}];")
+    a("    reg [31:0] pbuf_q;")
+    a("    reg        rt_copy;")
+    a("    reg [4:0]  rt_idx;")
+    a("    wire pbuf_we = r_word & ~r_vs & (r_port < 5'd25);")
+    a("    integer pi;")
+    a("    initial begin")
+    a(f"        for (pi = 0; pi < {32 * n}; pi = pi + 1) pbuf[pi] = 32'd0;")
     a("    end")
-    a("    // ras_start is checked too: the raster is still idle in the cycle it")
-    a("    // samples the start pulse, and the parameters must not change under it.")
-    a("    wire ras_free = ~ras_busy & ~ras_start;")
-    a("    assign param_we = tk_valid & ras_free & (tk_port < 8'd25);")
-    a("    assign param_idx = tk_port[4:0];")
-    a("    assign param_data = tk_data;")
+    a("    always @(posedge clk) begin")
+    a("        if (pbuf_we) pbuf[{r_src, r_port}] <= r_data;")
+    a("        pbuf_q <= pbuf[{token, rt_idx}];")
+    a("    end")
+    a("    // Words from the token holder that arrive while the raster is idle also")
+    a("    // go straight into the raster; when all 25 did, no copy is needed and")
+    a("    // the triangle retires at once (the common case: geometry-bound).")
+    a("    reg [24:0] dmask;")
+    a("    wire direct = pbuf_we & (r_src == token) & ~rt_copy & ~ras_busy & ~ras_start;")
+    a("    wire copy_we = rt_copy & (rt_idx != 5'd0);")
+    a("    assign param_we = copy_we | direct;")
+    a("    assign param_idx = copy_we ? (rt_idx - 5'd1) : r_port;")
+    a("    assign param_data = copy_we ? pbuf_q : r_data;")
+    a(f"    assign ev_vert_n = {{{{{max(0, cntw - 1)}{{1'b0}}}}, r_end & r_vs}};" if cntw > 1 else "    assign ev_vert_n = r_end & r_vs;")
+    a("")
+    a("    // ---- control plane: one packet per line per clock ----")
+    a("    // send(core, we, start, waddr, data): addressed to the core's WAU index,")
+    a("    // injected at its line's hub; the line routes it to the core.")
+    a("    task send;")
+    a(f"        input [{gw - 1}:0] k;")
+    a("        input we;")
+    a("        input go;")
+    a("        input [6:0] waddr;")
+    a("        input [8:0] ent;")
+    a("        input [31:0] data;")
+    a("        begin")
+    a("            case (k)")
     for k in range(n):
-        a(f"    assign gp_out_ready[{k}] = mode_vs[{k}] ? vs_grant[{k}] : ((token == {gw}'d{k}) & ras_free);")
-    vterms = " + ".join(f"{{{{{cntw - 1}{{1'b0}}}}, gp_done[{k}] & mode_vs[{k}]}}" if cntw > 1 else f"(gp_done[{k}] & mode_vs[{k}])" for k in range(n))
-    a(f"    assign ev_vert_n = {vterms};")
+        line = k // lsz
+        a(f"                {gw}'d{k}: begin hub_ctl_valid[{line}] <= 1'b1; "
+          f"hub_ctl_dst[{line * IDW} +: {IDW}] <= {IDW}'d{k}; "
+          f"hub_ctl_payload[{line * CTRL_WIDTH} +: {CTRL_WIDTH}] <= {{go, we, ent, waddr, data}}; end")
+    a("                default: ;")
+    a("            endcase")
+    a("        end")
+    a("    endtask")
+    a("    // Each line's control plane has one injector (its hub) and sinks that")
+    a("    // always accept, so a control packet is never refused; the sequencer")
+    a("    // relies on that. Checked in simulation.")
+    a("    // synthesis translate_off")
+    a("    always @(posedge clk) begin")
+    a("        if (rst_n && |(hub_ctl_valid & ~hub_ctl_ready)) begin")
+    a('            $display("FATAL: wgpu_front control packet refused by the highway");')
+    a("            $fatal(1);")
+    a("        end")
+    a("    end")
+    a("    // synthesis translate_on")
     a("")
     a("    // ---- sequencer ----")
     a("    reg [3:0] st;")
@@ -777,6 +855,7 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    reg [15:0] tk;")
     a("    reg [8:0] vs_entry;")
     a("    reg [8:0] setup_entry;")
+    a(f"    reg [{max(1, (lsz - 1).bit_length())}:0] sx;  // SETREG: core position along every line")
     a("    wire [15:0] half = h[0] ? cmd_q[31:16] : cmd_q[15:0];")
     a("    wire [7:0] slot_sum = vbase + vk[7:0];")
     a("    wire [7:0] t0_sum = tbase + cmd_q[7:0];")
@@ -800,8 +879,10 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
         a("            rd_block <= 23'd0; skip <= 2'd0; fetch_left <= 24'd0; rreq <= 1'b0; rbusy <= 1'b0;")
         a("            beats <= 2'd0; wr_pend <= 1'b0; wr_addr_r <= 23'd0; wr_data_r <= 32'd0;")
         a("            xaddr <= 23'd0; xcount <= 24'd0; xstore <= 1'b0;")
-    a(f"            gp_start <= {n}'d0; gp_entry <= 9'd0; gp_ext_we <= {n}'d0;")
-    a("            gp_ext_waddr <= 7'd0; gp_ext_wdata <= 32'd0;")
+    a(f"            hub_ctl_valid <= {lc}'d0; hub_ctl_dst <= {lc * IDW}'d0; hub_ctl_payload <= {lc * CTRL_WIDTH}'d0;")
+    a(f"            gbusy <= {n}'d0; rt_copy <= 1'b0; rt_idx <= 5'd0; dmask <= 25'd0; sx <= {max(1, (lsz - 1).bit_length())}'d0;")
+    if lc > 1:
+        a(f"            hub_rr <= {lw}'d0;")
     a("            ras_start <= 1'b0; ras_clear <= 1'b0; clear_color <= 8'd0;")
     a("            ztest <= 1'b1; zwrite <= 1'b1;")
     a("            ev_tri <= 1'b0; ev_cull <= 1'b0; ev_rast <= 1'b0;")
@@ -814,8 +895,7 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a(f"            vs_entry <= 9'd{image.entries[vs]};")
     a(f"            setup_entry <= 9'd{image.entries['setup']};")
     a("        end else begin")
-    a(f"            gp_start <= {n}'d0;")
-    a(f"            gp_ext_we <= {n}'d0;")
+    a(f"            hub_ctl_valid <= {lc}'d0;")
     a("            ras_start <= 1'b0;")
     a("            ras_clear <= 1'b0;")
     a("            ev_tri <= 1'b0;")
@@ -847,26 +927,50 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
         a("                end")
         a("            end")
         a("            if (wr_pend && mem_wr_ack) wr_pend <= 1'b0;")
-    a("            // finished set-ups wait for their turn")
-    a(f"            for (gi = 0; gi < {n}; gi = gi + 1) begin")
-    a("                if (gp_done[gi] && !mode_vs[gi]) begin")
-    a("                    finished[gi] <= 1'b1;")
-    a("                    culled_f[gi] <= gp_culled[gi];")
+    a("            // end-of-job reports (data plane)")
+    if lc > 1:
+        a(f"            if (hub_any) hub_rr <= (hub_sel == {lw}'d{lc - 1}) ? {lw}'d0 : hub_sel + {lw}'d1;")
+    a("            if (r_end) begin")
+    a("                gbusy[r_src] <= 1'b0;")
+    a("                if (!r_vs) begin")
+    a("                    finished[r_src] <= 1'b1;")
+    a("                    culled_f[r_src] <= r_data[0];")
     a("                end")
     a("            end")
-    a("            // in-order retirement")
-    a("            if (finished[token]) begin")
-    a("                if (culled_f[token]) begin")
-    a("                    ev_tri <= 1'b1;")
-    a("                    ev_cull <= 1'b1;")
-    a("                    finished[token] <= 1'b0;")
-    a(f"                    token <= {nxt('token')};")
-    a("                end else if (!ras_busy && !ras_start) begin")
+    a("            // in-order retirement: culled ones just pass the token; drawn ones")
+    a("            // copy their parked parameters into the idle raster, then start it")
+    a("            if (direct) dmask[r_port] <= 1'b1;")
+    a("            if (rt_copy) begin")
+    a("                rt_idx <= rt_idx + 5'd1;")
+    a("                if (rt_idx == 5'd25) begin")
+    a("                    rt_copy <= 1'b0;")
+    a("                    rt_idx <= 5'd0;")
     a("                    ev_tri <= 1'b1;")
     a("                    ev_rast <= 1'b1;")
     a("                    ras_start <= 1'b1;")
     a("                    finished[token] <= 1'b0;")
+    a("                    dmask <= 25'd0;")
     a(f"                    token <= {nxt('token')};")
+    a("                end")
+    a("            end else if (finished[token]) begin")
+    a("                if (culled_f[token]) begin")
+    a("                    ev_tri <= 1'b1;")
+    a("                    ev_cull <= 1'b1;")
+    a("                    finished[token] <= 1'b0;")
+    a("                    dmask <= 25'd0;")
+    a(f"                    token <= {nxt('token')};")
+    a("                end else if (!ras_busy && !ras_start) begin")
+    a("                    if (&dmask) begin")
+    a("                        ev_tri <= 1'b1;")
+    a("                        ev_rast <= 1'b1;")
+    a("                        ras_start <= 1'b1;")
+    a("                        finished[token] <= 1'b0;")
+    a("                        dmask <= 25'd0;")
+    a(f"                        token <= {nxt('token')};")
+    a("                    end else begin")
+    a("                        rt_copy <= 1'b1;")
+    a("                        rt_idx <= 5'd0;")
+    a("                    end")
     a("                end")
     a("            end")
     a("            case (st)")
@@ -945,27 +1049,39 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                    endcase")
     a("                end")
     a("                F_SETREG: begin")
-    a(f"                    gp_ext_we <= {{{n}{{1'b1}}}};")
-    a("                    gp_ext_waddr <= rsel;")
-    a("                    gp_ext_wdata <= cmd_q;")
-    a("                    adv;")
-    a("                    st <= F_RD;")
-    a("                    ret <= F_DEC;")
+    a("                    // broadcast: one packet to the core at position sx of every")
+    a("                    // line per clock -- the lines run in parallel")
+    a(f"                    case (sx)")
+    for x in range(lsz):
+        cores = ", ".join(str(l * lsz + x) for l in range(lc))
+        a(f"                        {max(1, (lsz - 1).bit_length()) + 1}'d{x}: begin  // cores {cores}")
+        for l in range(lc):
+            a(f"                            send({gw}'d{l * lsz + x}, 1'b1, 1'b0, rsel, 9'd0, cmd_q);")
+        a("                        end")
+    a("                        default: ;")
+    a("                    endcase")
+    sxw = max(1, (lsz - 1).bit_length()) + 1
+    a(f"                    if (sx == {sxw}'d{lsz - 1}) begin")
+    a(f"                        sx <= {sxw}'d0;")
+    a("                        adv;")
+    a("                        st <= F_RD;")
+    a("                        ret <= F_DEC;")
+    a("                    end else begin")
+    a(f"                        sx <= sx + {sxw}'d1;")
+    a("                    end")
     a("                end")
     a("                F_VWAIT: if (!engaged[vs_ptr]) begin")
     a("                    h <= 3'd0;")
     a("                    st <= F_VH;")
     a("                end")
     a("                F_VH: begin")
-    a("                    gp_ext_we[vs_ptr] <= 1'b1;")
-    a("                    gp_ext_waddr <= 7'd1 + {4'd0, h};")
-    a("                    gp_ext_wdata <= {{8{half[15]}}, half, 8'd0};")
+    a("                    // the last input word and the start travel as one packet")
+    a("                    send(vs_ptr, 1'b1, h == 3'd5, 7'd1 + {4'd0, h}, vs_entry, {{8{half[15]}}, half, 8'd0});")
     a("                    h <= h + 3'd1;")
     a("                    if (h[0]) begin")
     a("                        adv;")
     a("                        if (h == 3'd5) begin")
-    a("                            gp_start[vs_ptr] <= 1'b1;")
-    a("                            gp_entry <= vs_entry;")
+    a("                            gbusy[vs_ptr] <= 1'b1;")
     a("                            mode_vs[vs_ptr] <= 1'b1;")
     a("                            vslot[vs_ptr] <= slot_sum[VSB-1:0];")
     a("                            st <= F_VNEXT;")
@@ -993,14 +1109,9 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("                    st <= F_TCOPY;")
     a("                end")
     a("                F_TCOPY: begin")
-    a("                    if (cc != 5'd0) begin")
-    a("                        gp_ext_we[tri_ptr] <= 1'b1;")
-    a("                        gp_ext_waddr <= 7'd7 + {2'd0, cc};")
-    a("                        gp_ext_wdata <= vram_q;")
-    a("                    end")
+    a("                    if (cc != 5'd0) send(tri_ptr, 1'b1, cc == 5'd24, 7'd7 + {2'd0, cc}, setup_entry, vram_q);")
     a("                    if (cc == 5'd24) begin")
-    a("                        gp_start[tri_ptr] <= 1'b1;")
-    a("                        gp_entry <= setup_entry;")
+    a("                        gbusy[tri_ptr] <= 1'b1;")
     a("                        mode_vs[tri_ptr] <= 1'b0;")
     a("                        st <= F_TNEXT;")
     a("                    end")
@@ -1058,6 +1169,73 @@ def _render_front(cfg: GpuConfig, image: ProgramImage) -> str:
     a("    end")
     a("endmodule")
     return "\n".join(L) + "\n"
+
+
+# =============================================================================
+# wgpu_core.v -- a geometry core as a WAU core: station + processor
+# =============================================================================
+def _render_core() -> str:
+    return f"""`timescale 1ns/1ps
+`include "wgpu_defs.vh"
+
+// One geometry core seen as a WAU core: the station side takes control
+// packets off its router's local port (register writes, start) and turns
+// the processor's OUT words and its end of job into data-plane packets for
+// the coordinator hub (dst = HUB_DST, all ones). The processor never waits
+// on anything but its own local port, exactly like wau_core_station.
+module wgpu_core #(
+    parameter CORE_INDEX = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    // control plane (router local out)
+    input  wire        ctl_valid,
+    output wire        ctl_ready,
+    input  wire [{CTRL_WIDTH - 1}:0] ctl_payload,
+    // data plane (router local in)
+    output wire        res_valid,
+    input  wire        res_ready,
+    output wire [{CORE_ID_WIDTH - 1}:0] res_dst,
+    output wire [{DATA_WIDTH - 1}:0] res_payload,
+    output wire        busy
+);
+    wire start = ctl_valid & ctl_payload[{CTRL_START_BIT}];
+    wire ext_we = ctl_valid & ctl_payload[{CTRL_WE_BIT}];
+    wire done_pulse, culled, out_valid;
+    wire [7:0] out_port;
+    wire [31:0] out_data;
+    reg done_pend;
+
+    // The coordinator only writes a core it knows to be idle, so a control
+    // packet is always taken on arrival.
+    assign ctl_ready = 1'b1;
+
+    wgpu_gp gp_u (
+        .clk(clk), .rst_n(rst_n),
+        .start(start), .entry(ctl_payload[{CTRL_ENTRY_LSB + 8}:{CTRL_ENTRY_LSB}]),
+        .busy(busy), .done_pulse(done_pulse), .culled(culled),
+        .ext_we(ext_we), .ext_waddr(ctl_payload[{CTRL_WADDR_LSB + 6}:{CTRL_WADDR_LSB}]),
+        .ext_wdata(ctl_payload[{CTRL_DATA_LSB + 31}:{CTRL_DATA_LSB}]),
+        .out_valid(out_valid), .out_port(out_port), .out_data(out_data),
+        .out_ready(res_ready)
+    );
+
+    // OUT words and the end-of-job report never overlap: END follows the
+    // last OUT, which has already been accepted when it executes.
+    wire done_now = done_pulse | done_pend;
+    assign res_valid = out_valid | done_now;
+    assign res_dst = {{{CORE_ID_WIDTH}{{1'b1}}}};
+    assign res_payload = out_valid
+        ? {{CORE_INDEX[{CORE_ID_WIDTH - 1}:0], 1'b0, out_port[4:0], out_data}}
+        : {{CORE_INDEX[{CORE_ID_WIDTH - 1}:0], 1'b1, 5'd0, 31'd0, culled}};
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) done_pend <= 1'b0;
+        else if (done_pulse && !res_ready) done_pend <= 1'b1;
+        else if (done_pend && res_ready && !out_valid) done_pend <= 1'b0;
+    end
+endmodule
+"""
 
 
 # =============================================================================
@@ -1492,12 +1670,8 @@ module wgpu_top (
     reg [31:0] c_cycles, c_gp, c_rs, c_verts, c_tris, c_cull, c_rast, c_pixt, c_pixw, c_steps;
 
     wire front_busy;
-    wire [@@N1@@:0] gp_start, gp_busy, gp_done, gp_culled, gp_ext_we, gp_out_valid, gp_out_ready;
-    wire [8:0] gp_entry;
-    wire [6:0] gp_ext_waddr;
-    wire [31:0] gp_ext_wdata;
-    wire [@@N8@@:0] gp_out_port;
-    wire [@@N32@@:0] gp_out_data;
+    wire [@@N1@@:0] gp_busy;
+@@FABRIC_WIRES@@
     wire [@@VW1@@:0] ev_vert_n;
     wire param_we;
     wire [4:0] param_idx;
@@ -1513,9 +1687,8 @@ module wgpu_top (
         .cmd_wr_count(cmd_wr_count), .cmd_rd_count(cmd_rd_count),
         .kick(kick), .clear_overflow(clear_overflow), .busy(front_busy), .starved(front_starved),
         .overflow(front_overflow), .rd_count(front_rd_count), .wr_count(front_wr_count),
-        .gp_start(gp_start), .gp_entry(gp_entry), .gp_busy(gp_busy), .gp_done(gp_done), .gp_culled(gp_culled),
-        .gp_ext_we(gp_ext_we), .gp_ext_waddr(gp_ext_waddr), .gp_ext_wdata(gp_ext_wdata),
-        .gp_out_valid(gp_out_valid), .gp_out_port(gp_out_port), .gp_out_data(gp_out_data), .gp_out_ready(gp_out_ready),
+        .hub_ctl_valid(hub_ctl_valid), .hub_ctl_ready(hub_ctl_ready), .hub_ctl_dst(hub_ctl_dst), .hub_ctl_payload(hub_ctl_payload),
+        .hub_res_valid(hub_res_valid), .hub_res_ready(hub_res_ready), .hub_res_payload(hub_res_payload),
         .param_we(param_we), .param_idx(param_idx), .param_data(param_data),
         .ras_start(ras_start), .ras_clear(ras_clear), .clear_color(clear_color),
         .ztest(ztest), .zwrite(zwrite), .ras_busy(ras_busy),
@@ -1632,15 +1805,59 @@ def _render_top(cfg: GpuConfig) -> str:
     f = cfg.features
     n = cfg.geometry_cores
     vw = max(1, n.bit_length())
+    lc = cfg.fabric_lines
+    idw = CORE_ID_WIDTH
+    fabric_wires = f"""    // ---- WAU fabric: {n} geometry core(s) as a {cfg.line_size} x {lc} WAU grid ----
+    // Two wau_highway_mesh planes in the `lines` topology, as in a WAU build:
+    // control (coordinator hubs -> cores) and data (cores -> coordinator hubs).
+    wire [{lc - 1}:0] hub_ctl_valid, hub_ctl_ready, hub_res_valid, hub_res_ready;
+    wire [{lc * idw - 1}:0] hub_ctl_dst, hub_res_dst;
+    wire [{lc * CTRL_WIDTH - 1}:0] hub_ctl_payload;
+    wire [{lc * DATA_WIDTH - 1}:0] hub_res_payload;
+    wire [{n - 1}:0] ctl_valid, ctl_ready, res_valid, res_ready;
+    wire [{n * idw - 1}:0] ctl_dst, res_dst;
+    wire [{n * CTRL_WIDTH - 1}:0] ctl_payload;
+    wire [{n * DATA_WIDTH - 1}:0] res_payload;"""
+    all_lines = f"{lc}'h{(1 << lc) - 1:x}"
+    all_cores = f"{n}'h{(1 << n) - 1:x}"
+    planes = {
+        "ctl": (
+            CTRL_WIDTH,
+            f""".local_in_valid({n}'d0), .local_in_ready(), .local_in_dst({n * idw}'d0), .local_in_payload({n * CTRL_WIDTH}'d0),
+        .local_out_valid(ctl_valid), .local_out_ready(ctl_ready), .local_out_dst(ctl_dst), .local_out_payload(ctl_payload),
+        .hub_in_valid(hub_ctl_valid), .hub_in_ready(hub_ctl_ready), .hub_in_dst(hub_ctl_dst), .hub_in_payload(hub_ctl_payload),
+        .hub_out_valid(), .hub_out_ready({all_lines}), .hub_out_dst(), .hub_out_payload(),""",
+        ),
+        "res": (
+            DATA_WIDTH,
+            f""".local_in_valid(res_valid), .local_in_ready(res_ready), .local_in_dst(res_dst), .local_in_payload(res_payload),
+        .local_out_valid(), .local_out_ready({all_cores}), .local_out_dst(), .local_out_payload(),
+        .hub_in_valid({lc}'d0), .hub_in_ready(), .hub_in_dst({lc * idw}'d0), .hub_in_payload({lc * DATA_WIDTH}'d0),
+        .hub_out_valid(hub_res_valid), .hub_out_ready(hub_res_ready), .hub_out_dst(hub_res_dst), .hub_out_payload(hub_res_payload),""",
+        ),
+    }
     inst = []
+    for plane, (width, ports) in planes.items():
+        inst.append(f"""    wau_highway_mesh #(
+        .GRID_X({cfg.line_size}), .GRID_Y({lc}), .GRID_Z(1), .CORE_COUNT({n}),
+        .CORE_ID_WIDTH({idw}), .PAYLOAD_WIDTH({width}), .CONTRACT_BUS_ENABLE(0)
+    ) {plane}_mesh_u (
+        .clk(clk), .rst_n(rst_n),
+        {ports}
+        .contract_req({n}'d0), .contract_word({n * 18}'d0), .contract_call(), .contract_slot(),
+        .contract_grant_valid(), .contract_grant_core(), .contract_grant_mode(), .contract_grant_remaining(),
+        .contract_grant_count(), .contract_hold_cycles(), .contract_defer_count(),
+        .router_hop_count(), .router_stall_count(), .router_local_delivered_count(), .router_forward_count()
+    );""")
     for k in range(n):
         inst.append(
-            f"""    wgpu_gp gp_{k} (
+            f"""    wgpu_core #(.CORE_INDEX({k})) core_{k} (
         .clk(clk), .rst_n(rst_n),
-        .start(gp_start[{k}]), .entry(gp_entry), .busy(gp_busy[{k}]), .done_pulse(gp_done[{k}]), .culled(gp_culled[{k}]),
-        .ext_we(gp_ext_we[{k}]), .ext_waddr(gp_ext_waddr), .ext_wdata(gp_ext_wdata),
-        .out_valid(gp_out_valid[{k}]), .out_port(gp_out_port[{8 * k + 7}:{8 * k}]),
-        .out_data(gp_out_data[{32 * k + 31}:{32 * k}]), .out_ready(gp_out_ready[{k}])
+        .ctl_valid(ctl_valid[{k}]), .ctl_ready(ctl_ready[{k}]),
+        .ctl_payload(ctl_payload[{k * CTRL_WIDTH} +: {CTRL_WIDTH}]),
+        .res_valid(res_valid[{k}]), .res_ready(res_ready[{k}]),
+        .res_dst(res_dst[{k * idw} +: {idw}]), .res_payload(res_payload[{k * DATA_WIDTH} +: {DATA_WIDTH}]),
+        .busy(gp_busy[{k}])
     );"""
         )
     ext = cfg.external_words > 0
@@ -1695,6 +1912,7 @@ def _render_top(cfg: GpuConfig) -> str:
         VW1=vw - 1,
         VWPAD=32 - vw,
         GP_INSTANCES="\n".join(inst),
+        FABRIC_WIRES=fabric_wires,
         CAW1=cfg.cmd_addr_bits - 1,
         CAW=cfg.cmd_addr_bits,
         CAWPAD=32 - cfg.cmd_addr_bits,
@@ -1743,7 +1961,12 @@ def emit_gpu_verilog(cfg: GpuConfig, image: ProgramImage, out_dir: str | Path) -
     project = VerilogProject(header=VerilogHeader.spdx(_SPDX_IDENTIFIER, _LICENSE_REF_TEXT))
     project.add_verilog("wgpu_defs.vh", _render_defs(cfg, image))
     project.add_verilog("wgpu_ram_be.v", _RAM_BE)
+    # The WAU highway fabric the geometry cores sit on: the same renderers,
+    # hence the same modules, a WAU build emits for this grid shape.
+    for name, text in render_fabric(cfg).items():
+        project.add_verilog(name, text)
     project.add_verilog("wgpu_gp.v", _render_gp(cfg, image))
+    project.add_verilog("wgpu_core.v", _render_core())
     project.add_verilog("wgpu_front.v", _render_front(cfg, image))
     project.add_verilog("wgpu_lane.v", _render_lane(cfg))
     project.add_verilog("wgpu_raster.v", _render_raster(cfg))
@@ -1754,8 +1977,10 @@ def emit_gpu_verilog(cfg: GpuConfig, image: ProgramImage, out_dir: str | Path) -
 
 
 RTL_FILES = (
+    *(name for name in FABRIC_FILES if name.endswith(".v")),
     "wgpu_ram_be.v",
     "wgpu_gp.v",
+    "wgpu_core.v",
     "wgpu_front.v",
     "wgpu_lane.v",
     "wgpu_raster.v",

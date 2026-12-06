@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
 
 from .compiler import CompiledProject, build_fast_path_tables
+from .config import DeviceSpec
 from .scheduler import SchedulePlan, core_index
 from .utils import macro_name
 
@@ -31,39 +33,20 @@ def _op_macro(op_name: str) -> str:
     return macro_name(op_name)
 
 
-def _render_defs(project: CompiledProject) -> str:
-    cfg = project.config
+def _grid_defs_lines(device) -> list[str]:
+    """Grid macros: shared by the full `wau_defs.vh` and the fabric subset."""
+    return [
+        f"`define WAU_GRID_X {device.grid_x}",
+        f"`define WAU_GRID_Y {device.grid_y}",
+        f"`define WAU_GRID_Z {device.grid_z}",
+        f"`define WAU_CORE_COUNT {device.grid_x * device.grid_y * device.grid_z}",
+    ]
+
+
+def _highway_defs_lines(project) -> list[str]:
+    """Highway macros: shared by the full `wau_defs.vh` and the fabric subset."""
+    highway = project.config.device.highway
     lines: list[str] = []
-    lines.append("`ifndef WAU_DEFS_VH")
-    lines.append("`define WAU_DEFS_VH")
-    lines.append("")
-    lines.append(f"`define WAU_PROJECT_NAME \"{cfg.project_name}\"")
-    lines.append(f"`define WAU_ABSTRACTION_LANGUAGE \"{cfg.abstraction_language}\"")
-    lines.append(f"`define WAU_ABSTRACTION_VERSION {cfg.abstraction_version}")
-    lines.append(f"`define WAU_GRID_X {cfg.device.grid_x}")
-    lines.append(f"`define WAU_GRID_Y {cfg.device.grid_y}")
-    lines.append(f"`define WAU_GRID_Z {cfg.device.grid_z}")
-    lines.append(f"`define WAU_CORE_COUNT {cfg.device.grid_x * cfg.device.grid_y * cfg.device.grid_z}")
-    lines.append(f"`define WAU_DATA_WIDTH {cfg.device.data_width}")
-    lines.append(f"`define WAU_FLOW_ID_WIDTH {cfg.device.flow_id_width}")
-    lines.append(f"`define WAU_OPCODE_WIDTH {cfg.device.opcode_width}")
-    lines.append(f"`define WAU_LOCAL_RAM_DEPTH {cfg.device.local_ram_depth}")
-    lines.append(f"`define WAU_GLOBAL_RAM_DEPTH {cfg.device.global_ram_depth}")
-    lines.append(f"`define WAU_DATA_TYPE_COUNT {len(cfg.device.supported_data_types)}")
-    lines.append(f"`define WAU_FLOW_COUNT {len(project.flows)}")
-    lines.append(f"`define WAU_MAX_STAGES {project.max_stages}")
-    lines.append(f"`define WAU_COORD_MAX_IN_FLIGHT {cfg.coordinator.max_in_flight}")
-    lines.append(f"`define WAU_OP_COUNT {len(cfg.operations)}")
-    station_cache = cfg.compiler.station_cache
-    lines.append(f"`define WAU_STATION_CACHE_ENTRIES {station_cache.entries}")
-    lines.append(
-        f"`define WAU_STATION_CACHE_POLICY_{station_cache.replacement_policy.upper()} 1"
-    )
-    lines.append(
-        f"// Station cache policy: {station_cache.replacement_policy} "
-        f"({station_cache.entries} entries)"
-    )
-    highway = cfg.device.highway
     lines.append(f"`define WAU_HIGHWAY_TOPOLOGY_{highway.topology.upper()} 1")
     lines.append(f"`define WAU_HIGHWAY_TOPOLOGY_NAME \"{highway.topology}\"")
     lines.append(
@@ -91,6 +74,39 @@ def _render_defs(project: CompiledProject) -> str:
     lines.append(
         "// Contract bus modes: 0=pong, 1=burst, 2=stream, 3=reserve"
     )
+    return lines
+
+
+def _render_defs(project: CompiledProject) -> str:
+    cfg = project.config
+    lines: list[str] = []
+    lines.append("`ifndef WAU_DEFS_VH")
+    lines.append("`define WAU_DEFS_VH")
+    lines.append("")
+    lines.append(f"`define WAU_PROJECT_NAME \"{cfg.project_name}\"")
+    lines.append(f"`define WAU_ABSTRACTION_LANGUAGE \"{cfg.abstraction_language}\"")
+    lines.append(f"`define WAU_ABSTRACTION_VERSION {cfg.abstraction_version}")
+    lines.extend(_grid_defs_lines(cfg.device))
+    lines.append(f"`define WAU_DATA_WIDTH {cfg.device.data_width}")
+    lines.append(f"`define WAU_FLOW_ID_WIDTH {cfg.device.flow_id_width}")
+    lines.append(f"`define WAU_OPCODE_WIDTH {cfg.device.opcode_width}")
+    lines.append(f"`define WAU_LOCAL_RAM_DEPTH {cfg.device.local_ram_depth}")
+    lines.append(f"`define WAU_GLOBAL_RAM_DEPTH {cfg.device.global_ram_depth}")
+    lines.append(f"`define WAU_DATA_TYPE_COUNT {len(cfg.device.supported_data_types)}")
+    lines.append(f"`define WAU_FLOW_COUNT {len(project.flows)}")
+    lines.append(f"`define WAU_MAX_STAGES {project.max_stages}")
+    lines.append(f"`define WAU_COORD_MAX_IN_FLIGHT {cfg.coordinator.max_in_flight}")
+    lines.append(f"`define WAU_OP_COUNT {len(cfg.operations)}")
+    station_cache = cfg.compiler.station_cache
+    lines.append(f"`define WAU_STATION_CACHE_ENTRIES {station_cache.entries}")
+    lines.append(
+        f"`define WAU_STATION_CACHE_POLICY_{station_cache.replacement_policy.upper()} 1"
+    )
+    lines.append(
+        f"// Station cache policy: {station_cache.replacement_policy} "
+        f"({station_cache.entries} entries)"
+    )
+    lines.extend(_highway_defs_lines(project))
     lines.append(f"// Supported data types: {', '.join(cfg.device.supported_data_types)}")
     station_program = cfg.compiler.station_program
     lines.append(
@@ -3852,6 +3868,57 @@ def _render_program_json(project: CompiledProject) -> dict:
             }
             for program in project.config.programs
         ],
+    }
+
+
+@dataclass(frozen=True)
+class _FabricConfig:
+    device: DeviceSpec
+
+
+@dataclass(frozen=True)
+class _FabricView:
+    """The slice of a project the highway renderers read: ``config.device``."""
+
+    config: _FabricConfig
+
+
+# Files `render_highway_fabric` returns, in elaboration-friendly order.
+HIGHWAY_FABRIC_FILES = (
+    "wau_defs.vh",
+    "wau_neighbor_forward.v",
+    "wau_highway_contract.v",
+    "wau_highway_router.v",
+    "wau_highway_mesh.v",
+)
+
+
+def render_highway_fabric(device: DeviceSpec, *, owner: str) -> dict[str, str]:
+    """The WAU highway fabric alone, for another generator to instantiate.
+
+    Returns the very same `wau_neighbor_forward` / `wau_highway_contract` /
+    `wau_highway_router` / `wau_highway_mesh` text `emit_verilog` writes for a WAU grid of the same
+    device shape, plus the fabric subset of `wau_defs.vh` (grid and highway
+    macros, from the same helpers as the full header). WGPU uses it to put its
+    geometry cores on the WAU highway instead of private wiring.
+    """
+    view = _FabricView(_FabricConfig(device))
+    defs = [
+        "`ifndef WAU_DEFS_VH",
+        "`define WAU_DEFS_VH",
+        "",
+        f"// Highway-fabric subset of wau_defs.vh, emitted for {owner}.",
+        *_grid_defs_lines(device),
+        *_highway_defs_lines(view),
+        "",
+        "`endif",
+    ]
+    return {
+        "wau_defs.vh": "\n".join(defs) + "\n",
+        "wau_neighbor_forward.v": _render_neighbor_forward(),
+        "wau_highway_contract.v": _render_highway_contract(),
+        "wau_highway_router.v": _render_highway_router(view),
+        "wau_highway_mesh.v": _render_highway_mesh(view),
     }
 
 

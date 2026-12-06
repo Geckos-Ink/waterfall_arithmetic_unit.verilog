@@ -172,12 +172,46 @@ wau_viewer/
   stats_panel.py     # live performance + bottleneck readout
   main_window.py     # main app (transport controls + animation clock)
   recorder.py        # frame capture + MP4 (ffmpeg) / GIF (ffmpeg or Pillow)
+  gpu_trace.py       # WGPU mode, Qt-free: watcher module, iverilog run, trace parser, framebuffer replay
+  gpu_view.py        # WGPU mode: off-screen QPainter frames (fabric, raster lanes, framebuffer, occupancy)
 examples/
   de0_nano_demo.stim.json
   wau_4x4_pipeline_demo.json # tagged all-core pipeline/concurrency demo
   wau_3x3_demo.json          # earlier small ad-hoc demo circuit
   wau_mnist_demo_base.json   # 4x2 base used by the MNIST recording
 ```
+
+## WGPU mode: watching the GPU work
+
+The generated 3D GPU (WGPU) puts its geometry cores on the WAU fabric: a WAU
+grid on the `lines` highways, with the command processor as coordinator.
+`--gpu-config` plays a scene through that generated RTL and animates it:
+
+```bash
+python -m wau_viewer --gpu-config ../../src/python/configs/wgpu_de0_nano.json --scene cube   --record examples/wgpu_cube_wau_fabric.gif --framerate 20 --cycles-per-frame 4 --headless
+```
+
+![](examples/wgpu_cube_wau_fabric.gif)
+
+What it shows:
+
+- control packets from the coordinator through each line's hub to the cores
+  (constant broadcasts, job starts);
+- data packets back to the hub (shader `OUT` words, then one end-of-job packet
+  per job);
+- each core's job (vertex shader or triangle set-up), and the retire token;
+- set-up triangles retiring to the raster array in submission order;
+- the 32 pixel lanes writing, and the framebuffer filling in tile by tile;
+- an occupancy strip for every core and the raster.
+
+How it works: `gpu_trace.py` emits the WGPU with `waugen.gpu` and compiles it
+with the repository's own `tests/rtl/tb_wgpu_render.v` plus a second
+simulation root, `wgpu_viewer_trace`. That root only reads the testbench's
+`dut` through hierarchical references and writes one line per event. Before
+anything is drawn, the framebuffer rebuilt from the traced pixel writes must
+equal `GpuModel`'s byte for byte. `--scene` takes any `gpu-sim` scene (`triangle`, `cube`, `torus`,
+`showcase`, or a scenario directory). Without `--record`, a plain window plays the frames.
+Covered Qt-free by `tests/python/test_viewer_wgpu_trace.py`.
 
 ## Recording a demo video / GIF
 

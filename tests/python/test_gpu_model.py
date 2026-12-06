@@ -148,7 +148,7 @@ class EmitAndResourceTests(unittest.TestCase):
         # the GP only implements opcodes the programs use (no ANDI/NOP here)
         self.assertNotIn("OP_ANDI", gp)
         self.assertIn("OP_DIV", gp)
-        self.assertEqual(top.count("wgpu_gp gp_"), cfg.geometry_cores)
+        self.assertEqual(top.count("wgpu_core #("), cfg.geometry_cores)
         self.assertIn("`define WGPU_LANES 32", defs)
 
     def test_estimate_fits_board_budget(self) -> None:

@@ -13,6 +13,20 @@ Completed baseline:
 - Generated RTL for coordinator/core/station/ALU/top.
 - Initial verification with Python unit tests + `iverilog` testbenches.
 
+## Progress Update (2026-12-06, WGPU geometry cores on the WAU fabric)
+
+- WGPU's geometry side is now a WAU grid: `geometry.line_size` x `cores / line_size` cores on two `wau_highway_mesh` planes (`lines` topology), emitted by the WAU renderers through the new public `verilog_emit.render_highway_fabric` (byte-identical to a WAU build; `test_gpu_fabric.py`). `wgpu_front` is the coordinator and reaches cores only through its hubs; `wgpu_core` is the station around `wgpu_gp`; end of job is a data-plane packet.
+- In-order retirement moved into the coordinator: set-up results parked per core (one M9K), never refused, direct write to an idle raster, 26-clock copy otherwise. Any `line_size` is deadlock-free and pixel-identical (1x4, 2x2, 4x1 tested).
+- Board (2 x 2, 20,103 LE, 66/66 M9K, +15.05 ns at 25 MHz): 41/41 frames bit-exact. Cost vs private wiring: +317 LE, +1 M9K, +0.6 % (carrot-man resident) to +2.2 % (showcase resident) frame cycles. Record: `benchmarks/de0_nano_wgpu_wau_fabric_benchmark.txt`.
+- The pipelines viewer gained a WGPU mode (`--gpu-config`): a read-only watcher module next to `tb_wgpu_render` traces hub/core packets, jobs, retirement and pixel writes; the frames are drawn off-screen and the README GIF (`examples/wgpu_cube_wau_fabric.gif`) shows the cube scene. The replayed framebuffer is checked against the model before drawing.
+
+Left to do for WGPU-on-WAU (not implemented):
+15. Remove the per-job end-of-job beat (e.g. a `last` flag on the final OUT once the station can see END ahead) and let the coordinator take two packets per clock (vertex RAM and parked results are separate RAMs) -- together the measured 0.6-2.2 % overhead.
+16. Surface the fabric's router hop/stall counters over WGPU MMIO (appended registers) so the viewer and board runs measure the highway like a WAU build.
+17. Reuse more of the WAU core: the contract bus for set-up bursts, and a WAU-style tagged multi-job station so a core can accept its next job while its previous result is still parked.
+18. M9K is 66/66: the parked-result slots could move into the vertex RAM's spare capacity or the SDRAM tier to free a block.
+19. Viewer WGPU mode: per-hop packet positions from the router counters (once item 16 exists) instead of drawn travel time, and an interactive scrubber (the window currently only plays).
+
 ## Progress Update (2026-12-03, resident geometry in SDRAM)
 
 - New commands `STORE` / `CALL` and a generic external-memory port on `wgpu_top` (256-word CALL prefetch FIFO, 4-word bursts); board-side `sdr_sdram_ctrl.v` drives the DE0-Nano's 32 MB SDRAM; `tests/rtl/sdram_model.v` checks the protocol in every RTL test. `build_resident_scene` stores each mesh once; `run_wgpu.py --resident`.

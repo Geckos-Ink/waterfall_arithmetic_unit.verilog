@@ -14,7 +14,8 @@
     "y": 4
   },
   "geometry": {
-    "cores": 4
+    "cores": 4,
+    "line_size": 2
   },
   "features": {
     "depth_test": true,

@@ -17,7 +17,7 @@ from .config import GpuConfig
 from .isa import ProgramImage
 from .model import COLOR_BITS, DEPTH_BITS, EDGE_BITS
 
-RESOURCE_MODEL_VERSION = "wgpu_resource_model_v3"
+RESOURCE_MODEL_VERSION = "wgpu_resource_model_v4"
 
 # (depth, width) shapes of one Cyclone IV M9K block.
 _M9K_SHAPES = ((8192, 1), (4096, 2), (2048, 4), (1024, 9), (512, 18), (256, 36))
@@ -56,10 +56,15 @@ def estimate(config: GpuConfig, image: ProgramImage) -> dict:
     gp += 32 * (len(usage["shri_amounts"]) + len(usage["shli_amounts"])) // 2
     gp += 40 * len(ops & {"ADD", "SUB", "MIN", "MAX", "ADDI", "ANDI"})
     cores = config.geometry_cores
-    front = 400 + 90 * cores
+    lines = config.fabric_lines
+    front = 520 + 90 * cores + 48 * (lines - 1)  # coordinator: dispatch, hub round-robin, retirement copy
+    # WAU highway fabric: the data plane muxes a packet per forwarding router
+    # (the router counters are unused and pruned); the control plane has one
+    # injector, so it reduces to decode and valid steering.
+    fabric = 60 * (config.line_size - 1) * lines + 12 * cores
     top = 720  # MMIO + ten 32-bit event counters
     bridge = 420  # vJTAG bridge with streaming IRs + readback mux (board top)
-    total = lanes_le + central_raster + gp * cores + front + top + bridge
+    total = lanes_le + central_raster + gp * cores + front + fabric + top + bridge
 
     depth_words = config.depth
     m9k = {
@@ -69,6 +74,7 @@ def estimate(config: GpuConfig, image: ProgramImage) -> dict:
         "vertex": m9k_blocks(config.vertex_slots * 8, 32),
         "program": cores * m9k_blocks(1 << max(8, (len(image.instrs) - 1).bit_length()), 32),
         "regfile": cores * 2 * m9k_blocks(128, 32),
+        "setup_params": m9k_blocks(32 * cores, 32),  # parked set-up results, one slot per core
     }
     return {
         "model": RESOURCE_MODEL_VERSION,
@@ -79,6 +85,7 @@ def estimate(config: GpuConfig, image: ProgramImage) -> dict:
             "geometry_processor": gp,
             "geometry_cores": cores,
             "command_processor": front,
+            "wau_fabric": fabric,
             "top_mmio": top,
             "bridge": bridge,
             "total": total,
@@ -99,7 +106,9 @@ def fit_lanes(config: GpuConfig, image: ProgramImage) -> list[dict]:
             if config.features.dither and (lx % 4 or ly % 4):
                 continue
             for cores in range(1, 9):
-                cand = replace(config, lanes_x=lx, lanes_y=ly, geometry_cores=cores)
+                cand = replace(
+                    config, lanes_x=lx, lanes_y=ly, geometry_cores=cores, line_size=math.gcd(config.line_size, cores)
+                )
                 est = estimate(cand, image)
                 rows.append(
                     {

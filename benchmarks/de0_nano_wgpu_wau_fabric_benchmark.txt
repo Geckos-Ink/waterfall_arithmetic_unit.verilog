@@ -1,0 +1,67 @@
+WGPU geometry cores on the WAU highway fabric -- live DE0-Nano run, 2026-12-06
+==============================================================================
+
+Board        : Terasic DE0-Nano, Cyclone IV E EP4CE22F17C6, 32 MB SDRAM, USB-Blaster
+Toolchain    : Quartus Prime Lite 25.1std, Icarus Verilog
+Config       : src/python/configs/wgpu_de0_nano.json -- 4 pipelined geometry cores as a WAU
+               2 x 2 grid (geometry.line_size = 2: two `lines` highways of two cores),
+               32 lanes, 512-word ring, SDRAM command memory
+GPU clock    : 25 MHz
+Host         : demo/de0-nano/gpu/host/run_wgpu.py (immediate and --resident)
+Oracle       : waugen.gpu.model.GpuModel -- framebuffer byte-exact + counters
+Previous run : benchmarks/de0_nano_wgpu_sdram_benchmark.txt (same features, private wiring)
+
+What changed
+------------
+* The geometry cores are now a WAU grid on the WAU highway fabric: two wau_highway_mesh
+  planes (topology `lines`, contract bus off) emitted by the same renderers as a WAU build
+  (verilog_emit.render_highway_fabric; byte-identical modules, tests/python/test_gpu_fabric.py).
+* wgpu_front is the WAU coordinator: it reaches the cores only through its per-line hubs.
+  Control plane: register writes + start. Data plane: shader OUT words + an end-of-job
+  packet (src, done, culled). No side-band start/done/OUT wires remain.
+* wgpu_core = station + wgpu_gp (the WAU core/station split).
+* In-order retirement moved into the coordinator: set-up results are parked per core in a
+  128x32 RAM (one M9K) and never refused, so a line cannot wedge behind a core whose
+  triangle is not yet due. Words from the token holder arriving with the raster idle go
+  straight to the raster; only triangles that missed a word pay a 26-clock copy.
+
+Synthesis (Quartus Lite 25.1, gpu4_wau_fabric)
+----------------------------------------------
+Logic elements   20,103 / 22,320 (90 %)   (+317 vs the SDRAM image's 19,786)
+                 map-level split inside wgpu_top: fabric 11 LE (both planes; routers 1-6 LE
+                 each), coordinator +141, cores +37 each (station wrapper)
+M9K              66 / 66   (+1: parked set-up results)
+Setup slack      +15.05 ns @ 25 MHz (slow 85C), Fmax 40.08 MHz (was +15.51 ns / 40.8 MHz)
+
+Live frames -- 41/41 bit-exact
+------------------------------
+run                                   frames   result
+immediate: triangle/cube/torus/showcase x2   8/8   bit-exact
+immediate: carrot-man                   1/1   bit-exact
+resident:  showcase x16                16/16   bit-exact
+resident:  carrot-man x16              16/16   bit-exact
+(benchmarks/de0_nano_wgpu_wau_fabric_benchmark.json)
+
+GPU cycles vs the previous image (same scenes, same frames)
+-----------------------------------------------------------
+scene / mode                       before      now        delta
+showcase resident frame 0          45,860    46,858       +2.2 %
+carrot-man resident, 16 frames  3,467,947  3,489,714      +0.63 %
+carrot-man immediate (busy)       104,483   103,189       -1.2 %
+torus immediate (busy)             17,552    17,600       +0.3 %
+Host frame times are unchanged (JTAG-bound): resident carrot-man 0.10-0.11 s per frame.
+
+Simulation (iverilog, showcase, 5 kicks of 512 words)
+-----------------------------------------------------
+private wiring (before)         46,208 cycles
+fabric 4 lines x 1 core         46,943   (+1.6 %)
+fabric 2 lines x 2 (board)      47,039   (+1.8 %)
+fabric 1 line  x 4              47,185   (+2.1 %)
+all three byte-exact; without the direct path (always copy) the cost was +5.4 %.
+
+Observations
+------------
+* The overhead is the end-of-job packet (one extra data-plane beat per job) and the
+  one-packet-per-clock coordinator intake; cores no longer stall on a busy raster.
+* The layout (line_size) changes cycles by < 0.5 % between 1x4, 2x2 and 4x1.
+* M9K is now 66/66: anything further on-chip needs a block back (or SDRAM).

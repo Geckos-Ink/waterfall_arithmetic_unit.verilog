@@ -21,8 +21,15 @@ set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_RAS_N
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_WE_N
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DRAM_CS_N
 set_global_assignment -name VERILOG_FILE ../../basic-example/quartus/rtl/vJTAG.v
+# WAU highway fabric under the geometry cores (emitted by gpu-generate from the
+# same renderers as a WAU build; wau_defs.vh is the fabric subset).
+set_global_assignment -name VERILOG_FILE wgpu_rtl/wau_neighbor_forward.v
+set_global_assignment -name VERILOG_FILE wgpu_rtl/wau_highway_contract.v
+set_global_assignment -name VERILOG_FILE wgpu_rtl/wau_highway_router.v
+set_global_assignment -name VERILOG_FILE wgpu_rtl/wau_highway_mesh.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_ram_be.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_gp.v
+set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_core.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_front.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_lane.v
 set_global_assignment -name VERILOG_FILE wgpu_rtl/wgpu_raster.v
@@ -203,6 +210,7 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to ADC_SDAT
 # wau_de0_nano_basic.sdc reads the same value from WAU_BOARD_CLOCK_DIVIDE_LOG2.
 
 set_global_assignment -name LAST_QUARTUS_VERSION "25.1std.0 Lite Edition"
+
 
 
 

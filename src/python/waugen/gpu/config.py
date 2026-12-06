@@ -41,6 +41,9 @@ class GpuConfig:
     vertex_slots: int
     programs: tuple[str, ...]
     geometry_cores: int = 1
+    # Geometry cores per WAU highway line (the fabric's grid.x); the cores sit
+    # on geometry_cores // line_size independent `lines` highways.
+    line_size: int = 1
     external_words: int = 0  # 0 = no external command memory (no STORE/CALL)
     div_bits: int = 4
     logic_budget: int = 20000
@@ -97,6 +100,11 @@ class GpuConfig:
     @property
     def vslot_bits(self) -> int:
         return (self.vertex_slots - 1).bit_length()
+
+    @property
+    def fabric_lines(self) -> int:
+        """Independent WAU highway lines (the fabric's grid.y)."""
+        return self.geometry_cores // self.line_size
 
     def symbols(self) -> dict[str, int]:
         return {
@@ -164,6 +172,9 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
     gcores = int(geometry.get("cores", 1))
     if not 1 <= gcores <= 8:
         raise GpuConfigError("geometry.cores must be in [1, 8]")
+    line_size = int(geometry.get("line_size", 1))
+    if line_size < 1 or gcores % line_size:
+        raise GpuConfigError("geometry.line_size must be >= 1 and divide geometry.cores")
     div_bits = int(geometry.get("div_bits_per_clock", 4))
     if div_bits not in (1, 2, 3, 4, 6):
         raise GpuConfigError("geometry.div_bits_per_clock must divide 48 and be <= 6 (1, 2, 3, 4 or 6)")
@@ -182,6 +193,7 @@ def load_gpu_config_obj(payload: dict) -> GpuConfig:
         external_words=ext_words,
         programs=programs,
         geometry_cores=gcores,
+        line_size=line_size,
         div_bits=div_bits,
         logic_budget=int(device.get("logic_budget", 20000)),
         m9k_budget=int(device.get("m9k_budget", 66)),

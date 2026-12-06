@@ -22,7 +22,9 @@ CONFIGS = {
 @unittest.skipUnless(iverilog_available(), "iverilog/vvp not installed")
 class GpuRtlParityTests(unittest.TestCase):
     def _check(self, config_key: str, scene: str, *, through_jtag: bool = False) -> None:
-        cfg = load_gpu_config(CONFIGS[config_key])
+        self._check_config(load_gpu_config(CONFIGS[config_key]), config_key, scene, through_jtag=through_jtag)
+
+    def _check_config(self, cfg, config_key: str, scene: str, *, through_jtag: bool = False) -> None:
         image = build_program_image(cfg)
         words = build_scene_commands(cfg, image, demo_scene(scene))
         with tempfile.TemporaryDirectory() as tmp:
@@ -37,6 +39,14 @@ class GpuRtlParityTests(unittest.TestCase):
 
     def test_cube_single_geometry_core(self) -> None:
         self._check("1core", "cube")
+
+    def test_fabric_layout_does_not_change_pixels(self) -> None:
+        # The same four cores as one WAU highway line of 4 and as 4 lines of 1:
+        # routing and hub arbitration change timing only.
+        base = load_gpu_config(CONFIGS["4core"])
+        for line_size in (1, 4):
+            with self.subTest(line_size=line_size):
+                self._check_config(replace(base, line_size=line_size), f"line_size={line_size}", "cube")
 
     def test_triangle_through_board_bridge(self) -> None:
         # Bridge + vJTAG scan model: kick, streamed commands, status and
